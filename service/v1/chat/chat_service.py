@@ -13,7 +13,14 @@ from config.db.mongo_db import (
     users_collection,
 )
 from service.v1.hobbies.catalog import emoji_for_hobby, serialize_user
+from service.v1.location.cities import compute_city_proximity
+from service.v1.notifications.push_service import (
+    notify_user,
+    should_notify_direct_member,
+    should_notify_group_member,
+)
 from service.v1.realtime.ws_manager import ws_manager
+from service.v1.seed.demo_seed import seed_starter_community_if_enabled
 
 
 class CreateGroupRequest(BaseModel):
@@ -36,6 +43,11 @@ class PlanPayload(BaseModel):
     title: str = Field(..., min_length=2, max_length=100)
     when_text: str = Field(..., min_length=2, max_length=80)
     location_text: str = Field(default="TBD", max_length=120)
+    max_spots: Optional[int] = Field(default=None, ge=2, le=200)
+
+
+class SetNotificationModeRequest(BaseModel):
+    mode: str = Field(..., pattern="^(plans_only|all|muted)$")
 
 
 class SendMessageRequest(BaseModel):
@@ -78,6 +90,21 @@ async def _hydrate_conversation(conv: Dict[str, Any], viewer: Dict[str, Any]) ->
     group_hobby = (conv.get("hobby") or "").strip()
     matches_my_hobby = group_hobby.lower() in viewer_hobbies_lower
 
+    city_str = conv.get("city") or "Nearby"
+    city_tier, distance_km, distance_label = compute_city_proximity(
+        viewer.get("city") or "",
+        city_str,
+    )
+
+    muted_ids = {str(x) for x in (conv.get("muted_user_ids") or [])}
+    all_alerts_ids = {str(x) for x in (conv.get("all_alerts_user_ids") or [])}
+    if viewer_id in muted_ids:
+        notif_mode = "muted"
+    elif conv_type == "direct" or viewer_id in all_alerts_ids:
+        notif_mode = "all"
+    else:
+        notif_mode = "plans_only"
+
     return {
         "id": str(conv["id"]),
         "type": conv_type,
@@ -86,7 +113,11 @@ async def _hydrate_conversation(conv: Dict[str, Any], viewer: Dict[str, Any]) ->
         "hobby": group_hobby,
         "shared_hobbies": conv.get("shared_hobbies") or ([group_hobby] if group_hobby else []),
         "emoji": emoji,
-        "city": conv.get("city") or "Nearby",
+        "city": city_str,
+        "city_tier": city_tier,
+        "distance_km": distance_km,
+        "distance_label": distance_label,
+        "notification_mode": notif_mode,
         "description": conv.get("description") or "",
         "next_session_text": conv.get("next_session_text") or "",
         "max_members": int(conv.get("max_members") or 20),
@@ -132,6 +163,11 @@ async def list_my_conversations(
 
 
 async def start_or_get_direct_chat(me: Dict[str, Any], target_user_id: str) -> Dict[str, Any]:
+    if me.get("is_guest"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sign in with Google or Email to start a chat.",
+        )
     my_id = str(me["id"])
     target_id = target_user_id.strip()
     if not target_id or target_id == my_id:
@@ -185,6 +221,13 @@ async def list_public_groups(
         .sort("last_message_at", -1)
         .to_list(length=100)
     )
+    if not convs:
+        await seed_starter_community_if_enabled()
+        convs = (
+            await conversations_collection.find({"type": "group", "is_public": True})
+            .sort("last_message_at", -1)
+            .to_list(length=100)
+        )
 
     hobby_q = (hobby_filter or "").strip().lower()
     q = (search_query or "").strip().lower()
@@ -207,15 +250,26 @@ async def list_public_groups(
                 continue
         hydrated.append(await _hydrate_conversation(c, me))
 
-    # Rank squads that match the user's hobbies first!
+    # Rank squads by: User's own city -> Nearest cities -> All cities, then shared hobby & recency!
     hydrated.sort(
-        key=lambda g: (bool(g.get("matches_my_hobby")), g.get("last_message_at") or ""),
+        key=lambda g: (
+            int(g.get("city_tier", 2)) == 0,
+            int(g.get("city_tier", 2)) == 1,
+            -int(float(g.get("distance_km", 99999.0)) // 50),
+            bool(g.get("matches_my_hobby")),
+            g.get("last_message_at") or "",
+        ),
         reverse=True,
     )
     return hydrated
 
 
 async def create_group_conversation(me: Dict[str, Any], req: CreateGroupRequest) -> Dict[str, Any]:
+    if me.get("is_guest"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sign in with Google or Email to create a group squad.",
+        )
     my_id = str(me["id"])
     now_iso = datetime.now(timezone.utc).isoformat()
     conv_id = f"grp_{uuid.uuid4().hex[:20]}"
@@ -272,6 +326,11 @@ async def create_group_conversation(me: Dict[str, Any], req: CreateGroupRequest)
 
 
 async def join_group(me: Dict[str, Any], group_id: str) -> Dict[str, Any]:
+    if me.get("is_guest"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sign in with Google or Email to join this squad.",
+        )
     my_id = str(me["id"])
     conv = await conversations_collection.find_one({"id": group_id, "type": "group"})
     if not conv:
@@ -404,6 +463,11 @@ async def send_message(
     conversation_id: str,
     req: SendMessageRequest,
 ) -> Dict[str, Any]:
+    if me.get("is_guest"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sign in with Google or Email to send messages and meetup plans.",
+        )
     conv = await conversations_collection.find_one({"id": conversation_id})
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found.")
@@ -417,6 +481,7 @@ async def send_message(
                 {"id": conversation_id},
                 {"$addToSet": {"member_ids": my_id}},
             )
+            members.append(my_id)
         else:
             raise HTTPException(status_code=403, detail="Join this conversation before sending messages.")
 
@@ -426,13 +491,20 @@ async def send_message(
     if req.message_type == "plan":
         if not req.plan:
             raise HTTPException(status_code=400, detail="Plan details are required for plan messages.")
+        effective_max_spots = (
+            2
+            if conv.get("type") == "direct"
+            else (int(req.plan.max_spots) if req.plan.max_spots and req.plan.max_spots >= 2 else None)
+        )
         plan_dict = {
             "hobby": req.plan.hobby.strip(),
             "emoji": emoji_for_hobby(req.plan.hobby),
             "title": req.plan.title.strip(),
             "when_text": req.plan.when_text.strip(),
             "location_text": (req.plan.location_text or "TBD").strip(),
+            "max_spots": effective_max_spots,
             "rsvp_user_ids": [my_id],
+            "waitlist_user_ids": [],
         }
         if not text:
             text = f"📅 Plan: {plan_dict['title']} ({plan_dict['when_text']})"
@@ -441,12 +513,13 @@ async def send_message(
 
     now_iso = datetime.now(timezone.utc).isoformat()
     msg_id = f"msg_{uuid.uuid4().hex[:20]}"
+    sender_name = me.get("name") or "AfterPhiver"
     msg_doc: Dict[str, Any] = {
         "_id": msg_id,
         "id": msg_id,
         "conversation_id": conversation_id,
         "sender_id": my_id,
-        "sender_name": me.get("name") or "AfterPhiver",
+        "sender_name": sender_name,
         "sender_emoji": me.get("avatar_emoji") or "⚡",
         "message_type": req.message_type,
         "text": text,
@@ -467,6 +540,33 @@ async def send_message(
 
     clean_msg = {k: v for k, v in msg_doc.items() if k != "_id"}
     await ws_manager.broadcast(conversation_id, {"event": "message_created", "data": clean_msg})
+
+    # Smart Push Notification dispatch (Group Squads notify only on Meetup Plans by default!)
+    if conv.get("type") == "direct":
+        other_id = next((uid for uid in members if uid != my_id), None)
+        if other_id and not other_id.startswith("demo_") and should_notify_direct_member(conv, other_id):
+            notify_user(
+                other_id,
+                title=sender_name,
+                body=text,
+                data={"type": "direct_message", "conversation_id": conversation_id},
+            )
+    else:
+        is_plan = req.message_type == "plan"
+        grp_title = conv.get("title") or "Group Squad"
+        for oid in members:
+            if oid != my_id and not oid.startswith("demo_") and should_notify_group_member(
+                conv, oid, is_plan_or_waitlist=is_plan
+            ):
+                notify_user(
+                    oid,
+                    title=f"📅 {grp_title}" if is_plan else grp_title,
+                    body=f"{sender_name}: {text}",
+                    data={
+                        "type": "group_plan" if is_plan else "group_message",
+                        "conversation_id": conversation_id,
+                    },
+                )
 
     # If 1-on-1 chatting with a starter demo buddy, simulate a realistic live reply!
     if conv.get("type") == "direct" and not me.get("is_demo"):
@@ -546,6 +646,11 @@ async def toggle_plan_rsvp(
     conversation_id: str,
     message_id: str,
 ) -> Dict[str, Any]:
+    if me.get("is_guest"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sign in with Google or Email to RSVP to meetup plans.",
+        )
     conv = await conversations_collection.find_one({"id": conversation_id})
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found.")
@@ -553,7 +658,14 @@ async def toggle_plan_rsvp(
     my_id = str(me["id"])
     members = [str(x) for x in (conv.get("member_ids") or [])]
     if my_id not in members:
-        raise HTTPException(status_code=403, detail="Join the chat to RSVP.")
+        if conv.get("type") == "group" and conv.get("is_public"):
+            await conversations_collection.update_one(
+                {"id": conversation_id},
+                {"$addToSet": {"member_ids": my_id}},
+            )
+            members.append(my_id)
+        else:
+            raise HTTPException(status_code=403, detail="Join the chat to RSVP.")
 
     msg = await messages_collection.find_one({"id": message_id, "conversation_id": conversation_id})
     if not msg or msg.get("message_type") != "plan" or not isinstance(msg.get("plan"), dict):
@@ -561,14 +673,108 @@ async def toggle_plan_rsvp(
 
     plan = dict(msg["plan"])
     rsvps: List[str] = [str(x) for x in (plan.get("rsvp_user_ids") or [])]
+    waitlist: List[str] = [str(x) for x in (plan.get("waitlist_user_ids") or [])]
+    raw_max = plan.get("max_spots")
+    max_spots: Optional[int] = int(raw_max) if isinstance(raw_max, (int, float)) and int(raw_max) >= 2 else None
+
+    promoted_user_id: Optional[str] = None
+
     if my_id in rsvps:
         rsvps = [x for x in rsvps if x != my_id]
+        # Auto-Waitlist Promotion: if a confirmed player drops out, #1 on the waitlist gets the spot!
+        if max_spots and len(rsvps) < max_spots and waitlist:
+            promoted_user_id = waitlist.pop(0)
+            rsvps.append(promoted_user_id)
+    elif my_id in waitlist:
+        waitlist = [x for x in waitlist if x != my_id]
     else:
-        rsvps.append(my_id)
+        if max_spots and len(rsvps) >= max_spots:
+            waitlist.append(my_id)
+        else:
+            rsvps.append(my_id)
+
     plan["rsvp_user_ids"] = rsvps
+    plan["waitlist_user_ids"] = waitlist
+    plan["max_spots"] = max_spots
 
     await messages_collection.update_one({"id": message_id}, {"$set": {"plan": plan}})
     msg["plan"] = plan
     clean_msg = {k: v for k, v in msg.items() if k != "_id"}
     await ws_manager.broadcast(conversation_id, {"event": "message_updated", "data": clean_msg})
+
+    if promoted_user_id:
+        promoted_doc = await users_collection.find_one({"id": promoted_user_id})
+        promoted_name = (promoted_doc or {}).get("name") or "A squad member"
+        plan_title = plan.get("title") or "Meetup"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        sys_id = f"msg_{uuid.uuid4().hex[:20]}"
+        sys_text = f"🎉 {promoted_name} moved off the waitlist into '{plan_title}'!"
+        sys_doc = {
+            "_id": sys_id,
+            "id": sys_id,
+            "conversation_id": conversation_id,
+            "sender_id": promoted_user_id,
+            "sender_name": promoted_name,
+            "sender_emoji": "🎉",
+            "message_type": "system",
+            "text": sys_text,
+            "plan": None,
+            "created_at": now_iso,
+        }
+        await messages_collection.insert_one(sys_doc)
+        clean_sys = {k: v for k, v in sys_doc.items() if k != "_id"}
+        await ws_manager.broadcast(conversation_id, {"event": "message_created", "data": clean_sys})
+
+        if should_notify_group_member(conv, promoted_user_id, is_plan_or_waitlist=True):
+            notify_user(
+                promoted_user_id,
+                title="🎉 Spot Opened — You're In!",
+                body=f"You moved off the waitlist into '{plan_title}' ({plan.get('when_text') or 'upcoming'}).",
+                data={"type": "waitlist_promoted", "conversation_id": conversation_id},
+            )
+
     return clean_msg
+
+
+async def set_conversation_notification_mode(
+    me: Dict[str, Any],
+    conversation_id: str,
+    req: SetNotificationModeRequest,
+) -> Dict[str, Any]:
+    conv = await conversations_collection.find_one({"id": conversation_id})
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+
+    my_id = str(me["id"])
+    if req.mode == "muted":
+        await conversations_collection.update_one(
+            {"id": conversation_id},
+            {
+                "$addToSet": {"muted_user_ids": my_id},
+                "$pull": {"all_alerts_user_ids": my_id},
+            },
+        )
+    elif req.mode == "all":
+        await conversations_collection.update_one(
+            {"id": conversation_id},
+            {
+                "$pull": {"muted_user_ids": my_id},
+                "$addToSet": {"all_alerts_user_ids": my_id},
+            },
+        )
+    else:  # "plans_only"
+        await conversations_collection.update_one(
+            {"id": conversation_id},
+            {
+                "$pull": {"muted_user_ids": my_id},
+            },
+        )
+        await conversations_collection.update_one(
+            {"id": conversation_id},
+            {
+                "$pull": {"all_alerts_user_ids": my_id},
+            },
+        )
+
+    updated = await conversations_collection.find_one({"id": conversation_id})
+    return await _hydrate_conversation(updated or conv, me)

@@ -141,3 +141,22 @@ async def verify_ws_token(token: str) -> Optional[Dict[str, Any]]:
         return None
     user = await users_collection.find_one({"id": str(user_id)})
     return user
+
+
+async def get_optional_current_user(
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+) -> Optional[Dict[str, Any]]:
+    """Return authenticated user if a valid Bearer token is present (used for seamless Guest-to-Account upgrades)."""
+    if not authorization or not authorization.startswith("Bearer "):
+        return None
+    token = authorization.split(" ", 1)[1].strip()
+    if not token:
+        return None
+    try:
+        payload = decode_jwt_token(token, expected_type="access")
+    except ValueError:
+        return None
+    uid = payload.get("sub")
+    if not uid:
+        return None
+    return await users_collection.find_one({"id": str(uid)})

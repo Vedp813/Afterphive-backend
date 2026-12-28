@@ -15,12 +15,18 @@ class UpdateProfileRequest(BaseModel):
     bio: Optional[str] = Field(default=None, max_length=320)
     city: Optional[str] = Field(default=None, max_length=80)
     hobbies: Optional[List[str]] = None
+    photos: Optional[List[str]] = None
     skill_level: Optional[str] = Field(default=None, max_length=50)
     availability: Optional[List[str]] = None
     looking_for: Optional[List[str]] = None
     avatar_emoji: Optional[str] = Field(default=None, max_length=8)
     avatar_color: Optional[str] = Field(default=None, max_length=16)
     onboarding_completed: Optional[bool] = None
+
+
+class FcmTokenRequest(BaseModel):
+    token: str = Field(..., min_length=8, max_length=4096)
+    platform: Optional[str] = Field(default="mobile", max_length=30)
 
 
 class SafetyActionRequest(BaseModel):
@@ -64,6 +70,18 @@ async def update_my_profile(me: Dict[str, Any], req: UpdateProfileRequest) -> Di
         updates["avatar_color"] = req.avatar_color.strip()
     if req.onboarding_completed is not None:
         updates["onboarding_completed"] = req.onboarding_completed
+    if req.photos is not None:
+        cleaned_photos: List[str] = []
+        for raw_photo in req.photos[:2]:
+            p = (raw_photo or "").strip()
+            if not p:
+                continue
+            if not (p.startswith("data:image/") or p.startswith("https://") or p.startswith("http://")):
+                raise HTTPException(status_code=400, detail="Invalid photo format.")
+            if len(p) > 400_000:
+                raise HTTPException(status_code=413, detail="Photo exceeds max compressed size (300 KB).")
+            cleaned_photos.append(p)
+        updates["photos"] = cleaned_photos
 
     await users_collection.update_one({"id": my_id}, {"$set": updates})
     updated = await users_collection.find_one({"id": my_id})
@@ -121,3 +139,24 @@ async def report_user(me: Dict[str, Any], req: SafetyActionRequest) -> Dict[str,
         }
     )
     return {"reported": True, "report_id": rep_id}
+
+
+async def register_fcm_token(me: Dict[str, Any], req: FcmTokenRequest) -> Dict[str, Any]:
+    my_id = str(me["id"])
+    tok = req.token.strip()
+    existing = [str(t) for t in (me.get("fcm_tokens") or []) if str(t).strip() and str(t) != tok]
+    updated_tokens = ([tok] + existing)[:5]
+    await users_collection.update_one(
+        {"id": my_id},
+        {"$set": {"fcm_tokens": updated_tokens, "updated_at": datetime.now(timezone.utc).isoformat()}},
+    )
+    return {"registered": True, "device_count": len(updated_tokens)}
+
+
+async def unregister_fcm_token(me: Dict[str, Any], req: FcmTokenRequest) -> Dict[str, Any]:
+    my_id = str(me["id"])
+    await users_collection.update_one(
+        {"id": my_id},
+        {"$pull": {"fcm_tokens": req.token.strip()}},
+    )
+    return {"removed": True}

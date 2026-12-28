@@ -1,6 +1,6 @@
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 from common.util.verify_user import get_current_user
 from service.v1.hobbies.catalog import (
@@ -9,6 +9,7 @@ from service.v1.hobbies.catalog import (
     SKILL_LEVELS,
     serialize_user,
 )
+from service.v1.location.cities import search_cities
 from service.v1.profile import profile_service
 
 router = APIRouter(tags=["Profile & Hobbies"])
@@ -21,6 +22,12 @@ async def list_hobby_catalog():
         "skill_levels": SKILL_LEVELS,
         "availability_slots": AVAILABILITY_SLOTS,
     }
+
+
+@router.get("/cities", summary="Search global cities and neighborhoods for area-based matching")
+async def list_global_cities(q: Optional[str] = Query(default=None)):
+    items = search_cities(q)
+    return {"items": items, "count": len(items)}
 
 
 @router.get("/profile/me", summary="Get my full profile")
@@ -58,3 +65,19 @@ async def report_user_endpoint(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     return await profile_service.report_user(current_user, req)
+
+
+@router.post("/profile/fcm-token", summary="Register device FCM token for push notifications")
+async def register_device_token(
+    req: profile_service.FcmTokenRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    return await profile_service.register_fcm_token(current_user, req)
+
+
+@router.post("/profile/fcm-token/remove", summary="Remove device FCM token on sign out")
+async def remove_device_token(
+    req: profile_service.FcmTokenRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    return await profile_service.unregister_fcm_token(current_user, req)

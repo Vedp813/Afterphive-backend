@@ -78,7 +78,10 @@ def _issue_auth_response(user_doc: Dict[str, Any]) -> AuthTokensResponse:
     )
 
 
-async def register_with_email(req: RegisterEmailRequest) -> AuthTokensResponse:
+async def register_with_email(
+    req: RegisterEmailRequest,
+    guest_user: Optional[Dict[str, Any]] = None,
+) -> AuthTokensResponse:
     email = str(req.email).strip().lower()
     existing = await users_collection.find_one({"email": email})
     if existing:
@@ -87,9 +90,39 @@ async def register_with_email(req: RegisterEmailRequest) -> AuthTokensResponse:
             detail="An account with this email already exists. Please sign in instead.",
         )
 
-    uid = uuid.uuid4().hex[:24]
-    hobbies = _clean_hobbies(req.hobbies)
     now_iso = datetime.now(timezone.utc).isoformat()
+    req_hobbies = _clean_hobbies(req.hobbies)
+
+    # Seamless in-place upgrade if the caller is currently browsing as a Guest!
+    if guest_user and guest_user.get("is_guest"):
+        guest_id = str(guest_user["id"])
+        merged_hobbies = req_hobbies or list(guest_user.get("hobbies") or [])
+        city_clean = (req.city or "").strip()
+        if not city_clean or city_clean == "Bengaluru":
+            city_clean = (guest_user.get("city") or req.city or "Bengaluru").strip()
+        bio_clean = (req.bio or "").strip() or (guest_user.get("bio") or "")
+        avatar_emoji = (req.avatar_emoji or "").strip() or (
+            guest_user.get("avatar_emoji")
+            or (emoji_for_hobby(merged_hobbies[0]) if merged_hobbies else "⚡")
+        )
+        updates = {
+            "email": email,
+            "password_hash": hash_password(req.password),
+            "name": req.name.strip(),
+            "bio": bio_clean,
+            "city": city_clean or "Nearby",
+            "hobbies": merged_hobbies,
+            "onboarding_completed": bool(guest_user.get("onboarding_completed")) or len(merged_hobbies) > 0,
+            "avatar_emoji": avatar_emoji,
+            "is_guest": False,
+            "updated_at": now_iso,
+        }
+        await users_collection.update_one({"id": guest_id}, {"$set": updates})
+        upgraded = await users_collection.find_one({"id": guest_id})
+        return _issue_auth_response(upgraded or {**guest_user, **updates})
+
+    uid = uuid.uuid4().hex[:24]
+    hobbies = req_hobbies
     avatar_emoji = (req.avatar_emoji or "").strip() or (
         emoji_for_hobby(hobbies[0]) if hobbies else "⚡"
     )
@@ -103,6 +136,7 @@ async def register_with_email(req: RegisterEmailRequest) -> AuthTokensResponse:
         "bio": (req.bio or "").strip(),
         "city": (req.city or "Nearby").strip() or "Nearby",
         "hobbies": hobbies,
+        "photos": [],
         "skill_level": (req.skill_level or "Casual / Just for Fun").strip(),
         "availability": req.availability or ["Weekday Evenings (5–9 PM)"],
         "looking_for": ["1-on-1 Buddy", "Group Squads"],
@@ -118,7 +152,10 @@ async def register_with_email(req: RegisterEmailRequest) -> AuthTokensResponse:
     return _issue_auth_response(user_doc)
 
 
-async def login_with_email(req: EmailLoginRequest) -> AuthTokensResponse:
+async def login_with_email(
+    req: EmailLoginRequest,
+    guest_user: Optional[Dict[str, Any]] = None,
+) -> AuthTokensResponse:
     email = str(req.email).strip().lower()
     user = await users_collection.find_one({"email": email})
     if not user or not verify_password(req.password, user.get("password_hash")):
@@ -129,6 +166,17 @@ async def login_with_email(req: EmailLoginRequest) -> AuthTokensResponse:
     if "id" not in user:
         user["id"] = str(user["_id"])
         await users_collection.update_one({"_id": user["_id"]}, {"$set": {"id": user["id"]}})
+
+    # If logging in from a Guest session and the permanent account had no hobbies yet, carry over Guest hobbies!
+    if guest_user and guest_user.get("is_guest") and not (user.get("hobbies") or []) and (guest_user.get("hobbies") or []):
+        carry = {
+            "hobbies": guest_user["hobbies"],
+            "city": guest_user.get("city") or user.get("city") or "Bengaluru",
+            "onboarding_completed": True,
+        }
+        await users_collection.update_one({"id": user["id"]}, {"$set": carry})
+        user.update(carry)
+
     return _issue_auth_response(user)
 
 
@@ -185,7 +233,10 @@ async def refresh_jwt_tokens(req: JwtRefreshRequest) -> AuthTokensResponse:
     return _issue_auth_response(user)
 
 
-async def login_with_firebase_token(req: FirebaseLoginRequest) -> AuthTokensResponse:
+async def login_with_firebase_token(
+    req: FirebaseLoginRequest,
+    guest_user: Optional[Dict[str, Any]] = None,
+) -> AuthTokensResponse:
     decoded = await verify_firebase_id_token(req.id_token)
     fb_uid = str(decoded.get("user_id") or decoded.get("sub") or "").strip()
     email = str(decoded.get("email") or f"{fb_uid}@firebase.afterphive.app").strip().lower()
@@ -208,11 +259,39 @@ async def login_with_firebase_token(req: FirebaseLoginRequest) -> AuthTokensResp
                 user["id"] = str(user["_id"])
             await users_collection.update_one(
                 {"id": user["id"]},
-                {"$set": {"firebase_uid": fb_uid, "updated_at": now_iso}},
+                {"$set": {"firebase_uid": fb_uid, "is_guest": False, "updated_at": now_iso}},
             )
             user["firebase_uid"] = fb_uid
+            user["is_guest"] = False
 
-    # 3. Or create a fresh AfterPhive account for this Google/Firebase user
+    # If user already existed and caller was a Guest, carry over Guest hobbies if permanent account had none!
+    if user and guest_user and guest_user.get("is_guest") and str(user.get("id")) != str(guest_user.get("id")):
+        if not (user.get("hobbies") or []) and (guest_user.get("hobbies") or []):
+            carry = {
+                "hobbies": guest_user["hobbies"],
+                "city": guest_user.get("city") or user.get("city") or "Bengaluru",
+                "onboarding_completed": True,
+            }
+            await users_collection.update_one({"id": user["id"]}, {"$set": carry})
+            user.update(carry)
+
+    # 3. Seamless in-place Guest upgrade if no permanent account exists for this Google identity yet!
+    if not user and guest_user and guest_user.get("is_guest"):
+        guest_id = str(guest_user["id"])
+        guest_hobbies = list(guest_user.get("hobbies") or [])
+        updates = {
+            "firebase_uid": fb_uid,
+            "email": email,
+            "name": display_name[:60],
+            "city": (guest_user.get("city") or req.city or "Bengaluru").strip() or "Bengaluru",
+            "onboarding_completed": bool(guest_user.get("onboarding_completed")) or len(guest_hobbies) > 0,
+            "is_guest": False,
+            "updated_at": now_iso,
+        }
+        await users_collection.update_one({"id": guest_id}, {"$set": updates})
+        user = await users_collection.find_one({"id": guest_id}) or {**guest_user, **updates}
+
+    # 4. Or create a fresh AfterPhive account for this Google/Firebase user
     if not user:
         uid = uuid.uuid4().hex[:24]
         user = {
@@ -225,6 +304,7 @@ async def login_with_firebase_token(req: FirebaseLoginRequest) -> AuthTokensResp
             "bio": "",
             "city": (req.city or "Bengaluru").strip() or "Bengaluru",
             "hobbies": [],
+            "photos": [],
             "skill_level": "Casual / Just for Fun",
             "availability": ["Weekday Evenings (5–9 PM)"],
             "looking_for": ["1-on-1 Buddy", "Group Squads"],

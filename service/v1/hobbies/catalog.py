@@ -82,12 +82,14 @@ def emoji_for_hobby(hobby: str) -> str:
 def serialize_user(user: Dict[str, Any], include_private: bool = False) -> Dict[str, Any]:
     uid = str(user.get("id") or user.get("_id") or "")
     hobbies: List[str] = [str(h).strip() for h in (user.get("hobbies") or []) if str(h).strip()]
+    photos: List[str] = [str(p).strip() for p in (user.get("photos") or []) if str(p).strip()][:2]
     data: Dict[str, Any] = {
         "id": uid,
         "name": user.get("name") or "AfterPhiver",
         "bio": user.get("bio") or "",
         "city": user.get("city") or "Nearby",
         "hobbies": hobbies,
+        "photos": photos,
         "skill_level": user.get("skill_level") or "Casual / Just for Fun",
         "availability": user.get("availability") or ["Weekday Evenings (5–9 PM)"],
         "looking_for": user.get("looking_for") or ["1-on-1 Buddy", "Group Squads"],
@@ -95,9 +97,9 @@ def serialize_user(user: Dict[str, Any], include_private: bool = False) -> Dict[
         "avatar_color": user.get("avatar_color") or "#2EE59D",
         "onboarding_completed": bool(user.get("onboarding_completed", bool(hobbies))),
         "is_demo": bool(user.get("is_demo", False)),
+        "is_guest": bool(user.get("is_guest", False)),
         "created_at": str(user.get("created_at") or ""),
     }
     if include_private:
         data["email"] = user.get("email") or ""
-        data["is_guest"] = bool(user.get("is_guest", False))
     return data

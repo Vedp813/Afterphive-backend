@@ -58,7 +58,7 @@ async def post_chat_message(
 
 @router.post(
     "/chats/{conversation_id}/messages/{message_id}/rsvp",
-    summary="Toggle 'I'm In!' RSVP on an interactive Meetup Plan card",
+    summary="Toggle 'I'm In!' RSVP or Waitlist on an interactive Meetup Plan card",
 )
 async def rsvp_meetup_plan(
     conversation_id: str,
@@ -66,6 +66,22 @@ async def rsvp_meetup_plan(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     return await chat_service.toggle_plan_rsvp(current_user, conversation_id, message_id)
+
+
+@router.post(
+    "/chats/{conversation_id}/notifications",
+    summary="Set per-conversation push notification mode ('plans_only', 'all', or 'muted')",
+)
+async def update_chat_notification_mode(
+    conversation_id: str,
+    req: chat_service.SetNotificationModeRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    return await chat_service.set_conversation_notification_mode(
+        current_user,
+        conversation_id,
+        req,
+    )
 
 
 @router.get("/groups", summary="Discover public Hobby Group Chats & Sports Squads")

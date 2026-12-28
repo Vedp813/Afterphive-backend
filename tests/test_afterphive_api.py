@@ -76,7 +76,7 @@ class TestAfterPhiveBackend(unittest.TestCase):
             self.assertIn("Badminton", neha_card["shared_hobbies"])
             self.assertGreaterEqual(neha_card["match_score"], 70)
 
-            # 5. Test Pass + Free Rewind
+            # 5. Test Pass (must NOT deduct from 10 daily likes!) + Free Rewind
             pass_res = client.post(
                 "/api/v1/discover/swipe",
                 headers=headers_a,
@@ -84,13 +84,14 @@ class TestAfterPhiveBackend(unittest.TestCase):
             )
             self.assertEqual(pass_res.status_code, 200)
             self.assertFalse(pass_res.json()["matched"])
+            self.assertEqual(pass_res.json()["daily_likes_remaining"], 10)
 
             rewind_res = client.post("/api/v1/discover/rewind", headers=headers_a)
             self.assertEqual(rewind_res.status_code, 200)
             self.assertTrue(rewind_res.json()["rewound"])
             self.assertEqual(rewind_res.json()["restored_profile"]["id"], uid_b)
 
-            # 6. Ved sends a Spark Invite to Neha -> Neha sees Ved in Free 'Who Liked You' -> Neha swipes right -> Match!
+            # 6. Ved sends a Spark Invite to Neha (deducts 1 daily like -> 9 remaining!) -> Neha swipes right -> Match!
             spark_a = client.post(
                 "/api/v1/discover/swipe",
                 headers=headers_a,
@@ -103,6 +104,7 @@ class TestAfterPhiveBackend(unittest.TestCase):
             )
             self.assertEqual(spark_a.status_code, 200)
             self.assertFalse(spark_a.json()["matched"])  # Real users require mutual match!
+            self.assertEqual(spark_a.json()["daily_likes_remaining"], 9)
 
             likes_b = client.get("/api/v1/discover/likes-you", headers=headers_b)
             self.assertEqual(likes_b.status_code, 200)
@@ -120,6 +122,8 @@ class TestAfterPhiveBackend(unittest.TestCase):
             )
             self.assertEqual(like_b.status_code, 200)
             self.assertTrue(like_b.json()["matched"])
+            # Accepting an incoming Play Invite must NOT deduct from Neha's 10 daily likes!
+            self.assertEqual(like_b.json()["daily_likes_remaining"], 10)
             dm_conv_id = like_b.json()["conversation_id"]
             self.assertTrue(dm_conv_id.startswith("dm_"))
 
@@ -260,6 +264,170 @@ class TestAfterPhiveBackend(unittest.TestCase):
             self.assertEqual(fb_new_res.status_code, 200, fb_new_res.text)
             self.assertEqual(fb_new_res.json()["user"]["email"], "friend@gmail.com")
             self.assertEqual(fb_new_res.json()["user"]["name"], "Riya Friend")
+
+    def test_cities_photos_guest_upgrade_waitlist_and_notifications(self) -> None:
+        with TestClient(app) as client:
+            # 1. Global City Search
+            cities_res = client.get("/api/v1/cities?q=Toronto")
+            self.assertEqual(cities_res.status_code, 200)
+            self.assertTrue(any(c["city"] == "Toronto" for c in cities_res.json()["items"]))
+
+            # 2. Guest browsing -> blocked on Like/Join -> seamless in-place Account Upgrade!
+            guest_res = client.post("/api/v1/auth/guest", json={})
+            self.assertEqual(guest_res.status_code, 201)
+            guest_token = guest_res.json()["access_token"]
+            guest_id = guest_res.json()["user"]["id"]
+            self.assertTrue(guest_res.json()["user"]["is_guest"])
+            guest_headers = {
+                "Authorization": f"Bearer {guest_token}",
+                "X-Timezone-Offset-Minutes": "330",
+            }
+
+            # Guest picks hobbies, city (Pune), and an optional compressed photo
+            tiny_jpeg = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA=="
+            patch_guest = client.patch(
+                "/api/v1/profile/me",
+                headers=guest_headers,
+                json={
+                    "city": "Pune · Koregaon Park",
+                    "hobbies": ["Pickleball", "Volleyball"],
+                    "photos": [tiny_jpeg],
+                },
+            )
+            self.assertEqual(patch_guest.status_code, 200)
+            self.assertEqual(patch_guest.json()["photos"], [tiny_jpeg])
+
+            # Feed ranks Pune first (tier 0), then Mumbai (~120 km), before distant cities (Toronto/London)
+            feed_res = client.get("/api/v1/discover/feed?limit=40", headers=guest_headers)
+            self.assertEqual(feed_res.status_code, 200)
+            self.assertIn("next_reset_at", feed_res.json())
+            self.assertGreater(feed_res.json()["seconds_until_reset"], 0)
+            items = feed_res.json()["items"]
+            pune_idx = next(i for i, c in enumerate(items) if "Pune" in c["city"])
+            mumbai_idx = next(i for i, c in enumerate(items) if "Mumbai" in c["city"])
+            toronto_idx = next(i for i, c in enumerate(items) if "Toronto" in c["city"])
+            self.assertLess(pune_idx, mumbai_idx)
+            self.assertLess(mumbai_idx, toronto_idx)
+
+            # Guest can Pass while browsing, but cannot Like or Join Squads until signing in
+            target_demo_id = items[0]["id"]
+            guest_pass = client.post(
+                "/api/v1/discover/swipe",
+                headers=guest_headers,
+                json={"target_user_id": target_demo_id, "action": "pass"},
+            )
+            self.assertEqual(guest_pass.status_code, 200)
+
+            guest_like = client.post(
+                "/api/v1/discover/swipe",
+                headers=guest_headers,
+                json={"target_user_id": items[1]["id"], "action": "like"},
+            )
+            self.assertEqual(guest_like.status_code, 403)
+
+            # Upgrade Guest in-place via /auth/register while keeping exact user ID, hobbies, city & photo!
+            upgraded_res = client.post(
+                "/api/v1/auth/register",
+                headers=guest_headers,
+                json={
+                    "email": "upgraded.pune@afterphive.app",
+                    "password": "password123",
+                    "name": "Aarush Pune",
+                },
+            )
+            self.assertEqual(upgraded_res.status_code, 201, upgraded_res.text)
+            self.assertEqual(upgraded_res.json()["user"]["id"], guest_id)
+            self.assertFalse(upgraded_res.json()["user"]["is_guest"])
+            self.assertEqual(upgraded_res.json()["user"]["city"], "Pune · Koregaon Park")
+            self.assertEqual(upgraded_res.json()["user"]["hobbies"], ["Pickleball", "Volleyball"])
+            self.assertEqual(upgraded_res.json()["user"]["photos"], [tiny_jpeg])
+            u1_headers = {"Authorization": f"Bearer {upgraded_res.json()['access_token']}"}
+
+            # Now matching succeeds!
+            upgraded_like = client.post(
+                "/api/v1/discover/swipe",
+                headers=u1_headers,
+                json={"target_user_id": items[1]["id"], "action": "like"},
+            )
+            self.assertEqual(upgraded_like.status_code, 200)
+
+            # 3. Meetup Plan Spot Cap (2 spots) + Auto-Waitlist Promotion!
+            u2 = client.post(
+                "/api/v1/auth/register",
+                json={"email": "p2@afterphive.app", "password": "password123", "name": "Player Two", "hobbies": ["Badminton"]},
+            ).json()
+            u3 = client.post(
+                "/api/v1/auth/register",
+                json={"email": "p3@afterphive.app", "password": "password123", "name": "Player Three", "hobbies": ["Badminton"]},
+            ).json()
+            u2_headers = {"Authorization": f"Bearer {u2['access_token']}"}
+            u3_headers = {"Authorization": f"Bearer {u3['access_token']}"}
+
+            grp = client.post(
+                "/api/v1/groups",
+                headers=u1_headers,
+                json={
+                    "title": "Pune Singles Rally",
+                    "hobby": "Badminton",
+                    "city": "Pune",
+                    "description": "Quick spot-cap test",
+                    "next_session_text": "Today 6 PM",
+                    "is_public": True,
+                },
+            ).json()
+            gid = grp["id"]
+            client.post(f"/api/v1/groups/{gid}/join", headers=u2_headers)
+            client.post(f"/api/v1/groups/{gid}/join", headers=u3_headers)
+
+            # Test notification mode toggle & FCM token registration
+            fcm_reg = client.post(
+                "/api/v1/profile/fcm-token",
+                headers=u3_headers,
+                json={"token": "fake_fcm_device_token_12345", "platform": "android"},
+            )
+            self.assertEqual(fcm_reg.status_code, 200)
+            notif_pref = client.post(
+                f"/api/v1/chats/{gid}/notifications",
+                headers=u3_headers,
+                json={"mode": "all"},
+            )
+            self.assertEqual(notif_pref.status_code, 200)
+            self.assertEqual(notif_pref.json()["notification_mode"], "all")
+
+            # Create a 2-spot plan (u1 takes spot 1/2)
+            plan_created = client.post(
+                f"/api/v1/chats/{gid}/messages",
+                headers=u1_headers,
+                json={
+                    "message_type": "plan",
+                    "plan": {
+                        "hobby": "Badminton",
+                        "title": "1v1 Court 1",
+                        "when_text": "Today 6:30 PM",
+                        "location_text": "Koregaon Court",
+                        "max_spots": 2,
+                    },
+                },
+            )
+            self.assertEqual(plan_created.status_code, 201)
+            pmid = plan_created.json()["id"]
+            self.assertEqual(plan_created.json()["plan"]["max_spots"], 2)
+
+            # u2 takes spot 2/2 -> now full!
+            r2 = client.post(f"/api/v1/chats/{gid}/messages/{pmid}/rsvp", headers=u2_headers)
+            self.assertEqual(len(r2.json()["plan"]["rsvp_user_ids"]), 2)
+            self.assertEqual(r2.json()["plan"]["waitlist_user_ids"], [])
+
+            # u3 taps RSVP -> placed on Waitlist #1!
+            r3 = client.post(f"/api/v1/chats/{gid}/messages/{pmid}/rsvp", headers=u3_headers)
+            self.assertEqual(len(r3.json()["plan"]["rsvp_user_ids"]), 2)
+            self.assertEqual(r3.json()["plan"]["waitlist_user_ids"], [u3["user"]["id"]])
+
+            # u2 drops out -> u3 is AUTOMATICALLY promoted into rsvp_user_ids!
+            r2_cancel = client.post(f"/api/v1/chats/{gid}/messages/{pmid}/rsvp", headers=u2_headers)
+            self.assertIn(u3["user"]["id"], r2_cancel.json()["plan"]["rsvp_user_ids"])
+            self.assertNotIn(u2["user"]["id"], r2_cancel.json()["plan"]["rsvp_user_ids"])
+            self.assertEqual(r2_cancel.json()["plan"]["waitlist_user_ids"], [])
 
 
 if __name__ == "__main__":

@@ -60,3 +60,26 @@ async def chat_websocket_endpoint(
         ws_manager.disconnect(conversation_id, websocket)
     except Exception:
         ws_manager.disconnect(conversation_id, websocket)
+
+
+@router.websocket("/ws/notifications")
+async def user_notifications_websocket(
+    websocket: WebSocket,
+    token: str = Query(default=""),
+):
+    user = await verify_ws_token(token)
+    if not user:
+        await websocket.close(code=4401)
+        return
+
+    uid = str(user["id"])
+    await ws_manager.connect_user(uid, websocket)
+    try:
+        while True:
+            payload = await websocket.receive_json()
+            if payload.get("action") == "ping":
+                await websocket.send_json({"event": "pong"})
+    except WebSocketDisconnect:
+        ws_manager.disconnect_user(uid, websocket)
+    except Exception:
+        ws_manager.disconnect_user(uid, websocket)

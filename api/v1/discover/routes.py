@@ -1,6 +1,6 @@
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query
 
 from common.util.verify_user import get_current_user
 from service.v1.matching import matching_service
@@ -8,11 +8,12 @@ from service.v1.matching import matching_service
 router = APIRouter(prefix="/discover", tags=["Discovery & Swipes"])
 
 
-@router.get("/feed", summary="Get Tinder-style hobby swipe deck ranked by hobby compatibility")
+@router.get("/feed", summary="Get hobby swipe deck ranked by user city -> nearest cities -> all cities")
 async def discover_feed(
     hobby: Optional[str] = Query(default=None, description="Optional hobby filter e.g. Badminton"),
     city: Optional[str] = Query(default=None, description="Optional city filter"),
-    limit: int = Query(default=25, ge=1, le=50),
+    limit: int = Query(default=35, ge=1, le=60),
+    tz_offset: int = Header(default=0, alias="X-Timezone-Offset-Minutes"),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     cards = await matching_service.get_discovery_feed(
@@ -21,15 +22,24 @@ async def discover_feed(
         city_filter=city,
         limit=limit,
     )
-    return {"items": cards, "count": len(cards)}
+    quota = await matching_service.get_daily_likes_status(
+        str(current_user["id"]),
+        tz_offset_minutes=tz_offset,
+    )
+    return {"items": cards, "count": len(cards), **quota}
 
 
 @router.post("/swipe", summary="Swipe right (like/spark) or left (pass) on a hobby profile")
 async def swipe_profile(
     req: matching_service.SwipeRequest,
+    tz_offset: int = Header(default=0, alias="X-Timezone-Offset-Minutes"),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    return await matching_service.perform_swipe(current_user, req)
+    return await matching_service.perform_swipe(
+        current_user,
+        req,
+        tz_offset_minutes=tz_offset,
+    )
 
 
 @router.post("/rewind", summary="Free Rewind: undo your last skipped profile")
@@ -46,7 +56,18 @@ async def reset_passes(
     return await matching_service.reset_passed_profiles(current_user)
 
 
-@router.get("/likes-you", summary="Free 'Who Wants to Play With You' — people who already swiped right on you")
+@router.post("/reset-demo", summary="Pre-launch testing: reload all demo profiles into your swipe deck")
+async def reset_demo(
+    tz_offset: int = Header(default=0, alias="X-Timezone-Offset-Minutes"),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    return await matching_service.reset_demo_profiles_for_testing(
+        current_user,
+        tz_offset_minutes=tz_offset,
+    )
+
+
+@router.get("/likes-you", summary="Free 'Play Invites' — people who already swiped right on you")
 async def likes_you(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):

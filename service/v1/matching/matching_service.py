@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fastapi import HTTPException, status
@@ -14,8 +14,18 @@ from config.db.mongo_db import (
     users_collection,
 )
 from service.v1.hobbies.catalog import emoji_for_hobby, serialize_user
+from service.v1.location.cities import compute_city_proximity
+from service.v1.notifications.push_service import notify_user
 from service.v1.realtime.ws_manager import ws_manager
-from service.v1.seed.demo_seed import ensure_starter_likes_for_user
+from service.v1.seed.demo_seed import (
+    ensure_starter_likes_for_user,
+    reset_demo_swipes_for_user,
+    seed_starter_community_if_enabled,
+)
+
+
+DAILY_LIKES_LIMIT = 10
+AFTERPHIVE_RESET_HOUR_LOCAL = 17  # 5:00 PM local time ("AfterPhive Drop")
 
 
 class SwipeRequest(BaseModel):
@@ -23,6 +33,78 @@ class SwipeRequest(BaseModel):
     action: str = Field(..., pattern="^(pass|like|spark)$")
     note: Optional[str] = Field(default=None, max_length=240)
     hobby_focus: Optional[str] = Field(default=None, max_length=50)
+
+
+def afterphive_cycle_bounds_utc(tz_offset_minutes: int = 0) -> Tuple[datetime, datetime, int]:
+    """
+    Computes the current 5:00 PM -> next-day 5:00 PM local 'AfterPhive Drop' window in UTC.
+    """
+    clamped_offset = max(-720, min(840, int(tz_offset_minutes or 0)))
+    offset_delta = timedelta(minutes=clamped_offset)
+    utc_now = datetime.now(timezone.utc)
+    local_now = utc_now + offset_delta
+
+    today_5pm_local = local_now.replace(
+        hour=AFTERPHIVE_RESET_HOUR_LOCAL,
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
+    if local_now >= today_5pm_local:
+        cycle_start_local = today_5pm_local
+    else:
+        cycle_start_local = today_5pm_local - timedelta(days=1)
+
+    next_reset_local = cycle_start_local + timedelta(days=1)
+    cycle_start_utc = cycle_start_local - offset_delta
+    next_reset_utc = next_reset_local - offset_delta
+    seconds_until_reset = max(0, int((next_reset_utc - utc_now).total_seconds()))
+    return (cycle_start_utc, next_reset_utc, seconds_until_reset)
+
+
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    val = str(raw or "").strip()
+    if not val:
+        return None
+    try:
+        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+async def get_daily_likes_status(
+    user_id: str,
+    tz_offset_minutes: int = 0,
+) -> Dict[str, Any]:
+    """
+    Count outgoing 'like'/'spark' swipes in the current 5:00 PM local AfterPhive cycle.
+    Passes and accepting incoming Play Invites are always free.
+    """
+    cycle_start_utc, next_reset_utc, seconds_until_reset = afterphive_cycle_bounds_utc(
+        tz_offset_minutes
+    )
+    liked_docs = await swipes_collection.find(
+        {"swiper_id": user_id, "action": {"$in": ["like", "spark"]}}
+    ).to_list(length=500)
+
+    used_in_cycle = 0
+    for d in liked_docs:
+        if d.get("is_invite_accept") or d.get("is_starter_seed"):
+            continue
+        created_dt = _parse_iso_utc(d.get("created_at"))
+        if created_dt and created_dt >= cycle_start_utc:
+            used_in_cycle += 1
+
+    return {
+        "daily_likes_limit": DAILY_LIKES_LIMIT,
+        "daily_likes_used": used_in_cycle,
+        "daily_likes_remaining": max(0, DAILY_LIKES_LIMIT - used_in_cycle),
+        "next_reset_at": next_reset_utc.isoformat(),
+        "seconds_until_reset": seconds_until_reset,
+    }
 
 
 def compute_compatibility(me: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, Any]:
@@ -36,16 +118,10 @@ def compute_compatibility(me: Dict[str, Any], candidate: Dict[str, Any]) -> Dict
     cand_avail = set(candidate.get("availability") or [])
     shared_avail = [slot for slot in (candidate.get("availability") or []) if slot in my_avail]
 
-    my_city = (me.get("city") or "").strip().lower()
-    cand_city = (candidate.get("city") or "").strip().lower()
-    same_city = bool(
-        my_city
-        and cand_city
-        and (
-            my_city == cand_city
-            or my_city.split("·")[0].strip() == cand_city.split("·")[0].strip()
-        )
-    )
+    my_city = (me.get("city") or "").strip()
+    cand_city = (candidate.get("city") or "").strip()
+    city_tier, distance_km, distance_label = compute_city_proximity(my_city, cand_city)
+    same_city = city_tier == 0
 
     # Base score + weighted boosts
     score = 48
@@ -54,7 +130,9 @@ def compute_compatibility(me: Dict[str, Any], candidate: Dict[str, Any]) -> Dict
     if shared_avail:
         score += min(10, 6 + (len(shared_avail) - 1) * 4)
     if same_city:
-        score += 6
+        score += 8
+    elif city_tier == 1 and distance_km <= 250:
+        score += 4
     if me.get("skill_level") and me.get("skill_level") == candidate.get("skill_level"):
         score += 4
     score = max(45, min(99, score))
@@ -68,6 +146,8 @@ def compute_compatibility(me: Dict[str, Any], candidate: Dict[str, Any]) -> Dict
     if same_city:
         city_short = (candidate.get("city") or "Nearby").split("·")[0].strip()
         reasons.append(f"Near {city_short}")
+    elif distance_label:
+        reasons.append(distance_label)
     elif shared_avail:
         reasons.append(f"Free {shared_avail[0].split('(')[0].strip()}")
 
@@ -79,6 +159,9 @@ def compute_compatibility(me: Dict[str, Any], candidate: Dict[str, Any]) -> Dict
         "shared_availability": shared_avail,
         "match_score": score,
         "match_reason": " · ".join(reasons[:2]),
+        "city_tier": city_tier,
+        "distance_km": distance_km,
+        "distance_label": distance_label,
     }
 
 
@@ -97,7 +180,7 @@ async def get_discovery_feed(
     me: Dict[str, Any],
     hobby_filter: Optional[str] = None,
     city_filter: Optional[str] = None,
-    limit: int = 25,
+    limit: int = 35,
 ) -> List[Dict[str, Any]]:
     my_id = str(me["id"])
     await ensure_starter_likes_for_user(me)
@@ -141,16 +224,21 @@ async def get_discovery_feed(
         card["incoming_spark_note"] = (inc.get("note") or "") if inc else ""
         results.append(card)
 
-    # Sort by: incoming spark/like + shared hobby match score descending
+    # Rank strictly by: User's own city -> Nearest cities (50 km distance bands) -> All cities,
+    # and within each geographic band prioritize shared hobbies, real users, and compatibility score!
     results.sort(
         key=lambda c: (
+            int(c.get("city_tier", 2)) == 0,
+            int(c.get("city_tier", 2)) == 1,
+            -int(float(c.get("distance_km", 99999.0)) // 50),
             len(c.get("shared_hobbies") or []) > 0,
+            not bool(c.get("is_demo")),
             bool(c.get("liked_you")),
             int(c.get("match_score") or 0),
         ),
         reverse=True,
     )
-    return results[: max(1, min(limit, 50))]
+    return results[: max(1, min(limit, 60))]
 
 
 async def ensure_direct_conversation_for_match(
@@ -223,7 +311,11 @@ async def _append_system_or_opening_message(
     await ws_manager.broadcast(conversation_id, {"event": "message_created", "data": msg_doc})
 
 
-async def perform_swipe(me: Dict[str, Any], req: SwipeRequest) -> Dict[str, Any]:
+async def perform_swipe(
+    me: Dict[str, Any],
+    req: SwipeRequest,
+    tz_offset_minutes: int = 0,
+) -> Dict[str, Any]:
     my_id = str(me["id"])
     target_id = req.target_user_id.strip()
     if not target_id or target_id == my_id:
@@ -232,12 +324,47 @@ async def perform_swipe(me: Dict[str, Any], req: SwipeRequest) -> Dict[str, Any]
             detail="Invalid swipe target.",
         )
 
+    # Guests can browse and pass freely, but must sign in with Google or Email to match or send notes!
+    if me.get("is_guest") and req.action in ("like", "spark"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sign in with Google or Email to match and chat while keeping your hobbies!",
+        )
+
     target_user = await users_collection.find_one({"id": target_id})
     if not target_user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Profile not found.",
         )
+
+    # Check if target already liked/sparked me (accepting an incoming invite is ALWAYS free!)
+    reverse_swipe = await swipes_collection.find_one(
+        {"swiper_id": target_id, "target_id": my_id, "action": {"$in": ["like", "spark"]}}
+    )
+    is_accepting_invite = bool(reverse_swipe) and req.action in ("like", "spark")
+
+    # Enforce 10 daily likes limit (resets at 5:00 PM local time!) ONLY on outgoing 'like' / 'spark' swipes
+    if req.action in ("like", "spark") and not is_accepting_invite:
+        cycle_start_utc, _, _ = afterphive_cycle_bounds_utc(tz_offset_minutes)
+        existing_swipe = await swipes_collection.find_one(
+            {"swiper_id": my_id, "target_id": target_id}
+        )
+        existing_dt = _parse_iso_utc(existing_swipe.get("created_at")) if existing_swipe else None
+        already_counted_in_cycle = bool(
+            existing_swipe
+            and existing_swipe.get("action") in ("like", "spark")
+            and not existing_swipe.get("is_invite_accept")
+            and existing_dt
+            and existing_dt >= cycle_start_utc
+        )
+        if not already_counted_in_cycle:
+            quota = await get_daily_likes_status(my_id, tz_offset_minutes=tz_offset_minutes)
+            if quota["daily_likes_remaining"] <= 0:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="You've used all 10 daily likes! 10 fresh likes drop at 5:00 PM.",
+                )
 
     now_iso = datetime.now(timezone.utc).isoformat()
     swipe_id = f"sw_{my_id}_{target_id}"
@@ -254,23 +381,22 @@ async def perform_swipe(me: Dict[str, Any], req: SwipeRequest) -> Dict[str, Any]
                 "action": req.action,
                 "note": note_clean,
                 "hobby_focus": focus_clean,
+                "is_invite_accept": is_accepting_invite,
                 "created_at": now_iso,
             }
         },
         upsert=True,
     )
 
+    quota_after = await get_daily_likes_status(my_id, tz_offset_minutes=tz_offset_minutes)
+
     if req.action == "pass":
         return {
             "matched": False,
             "action": "pass",
             "target_user_id": target_id,
+            **quota_after,
         }
-
-    # Check if target already liked/sparked me
-    reverse_swipe = await swipes_collection.find_one(
-        {"swiper_id": target_id, "target_id": my_id, "action": {"$in": ["like", "spark"]}}
-    )
 
     comp = compute_compatibility(me, target_user)
     shared_hobbies: List[str] = comp["shared_hobbies"]
@@ -282,10 +408,19 @@ async def perform_swipe(me: Dict[str, Any], req: SwipeRequest) -> Dict[str, Any]
 
     is_mutual = bool(reverse_swipe) or demo_reciprocates
     if not is_mutual:
+        sender_name = me.get("name") or "A hobby buddy"
+        activity_hint = focus_clean or (shared_hobbies[0] if shared_hobbies else "an after-5 session")
+        notify_user(
+            target_id,
+            title=f"New Play Invite from {sender_name}",
+            body=note_clean if note_clean else f"Invited you to play {activity_hint}!",
+            data={"type": "play_invite", "sender_id": my_id},
+        )
         return {
             "matched": False,
             "action": req.action,
             "target_user_id": target_id,
+            **quota_after,
         }
 
     # Record match idempotently
@@ -326,6 +461,13 @@ async def perform_swipe(me: Dict[str, Any], req: SwipeRequest) -> Dict[str, Any]
     partner_card = serialize_user(target_user, include_private=False)
     partner_card.update(comp)
 
+    notify_user(
+        target_id,
+        title=f"It's a Match with {me.get('name') or 'a new buddy'}!",
+        body=f"Matched on {shared_hobbies[0] if shared_hobbies else 'AfterPhive'} — plan a session after 5!",
+        data={"type": "match", "conversation_id": conv["id"]},
+    )
+
     return {
         "matched": True,
         "action": req.action,
@@ -334,6 +476,7 @@ async def perform_swipe(me: Dict[str, Any], req: SwipeRequest) -> Dict[str, Any]
         "shared_hobbies": shared_hobbies,
         "match_score": comp["match_score"],
         "partner": partner_card,
+        **quota_after,
     }
 
 
@@ -367,6 +510,17 @@ async def reset_passed_profiles(me: Dict[str, Any]) -> Dict[str, Any]:
     my_id = str(me["id"])
     res = await swipes_collection.delete_many({"swiper_id": my_id, "action": "pass"})
     return {"reset_count": res.deleted_count}
+
+
+async def reset_demo_profiles_for_testing(
+    me: Dict[str, Any],
+    tz_offset_minutes: int = 0,
+) -> Dict[str, Any]:
+    """Pre-launch testing perk: Reload fake/demo profiles back into the swipe deck."""
+    await seed_starter_community_if_enabled()
+    stats = await reset_demo_swipes_for_user(me)
+    quota = await get_daily_likes_status(str(me["id"]), tz_offset_minutes=tz_offset_minutes)
+    return {"reset_count": stats["restored_count"], **quota}
 
 
 async def get_who_liked_you(me: Dict[str, Any]) -> List[Dict[str, Any]]:
