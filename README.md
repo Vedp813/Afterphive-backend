@@ -1,61 +1,48 @@
-# AfterPhive Backend — Free Render Hosting & APK Guide
+# AfterPhive Backend — Free Render Hosting, Firebase Auth & APK Guide
 
-FastAPI + Motor (MongoDB Atlas Free M0) + Native WebSockets backend for **AfterPhive** — the 100% free after-5 PM hobby, sports & evening walk matcher with Tinder-style hobby swiping, 1-on-1 chats, public & private Group Squads, and interactive Meetup Plan RSVP cards.
+FastAPI + Motor (MongoDB Atlas Free M0) + Firebase Google Auth + Native WebSockets backend for **AfterPhive** — the 100% free after-5 PM hobby, sports & evening walk matcher with swipe cards, 1-on-1 chats, public & private Group Squads, and interactive Meetup Invite RSVP cards.
 
-Zero paid APIs required:
-- **Auth**: Built-in HS256 JWT (Email + Password & 1-Tap Guest mode) — free forever, no OTP/SMS fees.
-- **Database**: MongoDB Atlas Free M0 (with automatic zero-config in-memory fallback for local dev & tests).
-- **Rate Limiting**: Optional Redis (automatic in-memory fallback when `REDIS_URL` is unset).
-- **Real-time Chat**: Native FastAPI WebSockets (`/ws/chat/{conversation_id}`) + REST endpoints.
-
----
-
-## 1. Run Locally (Zero Config Required!)
-
-```bash
-cd Afterphive/afterphive-backend
-.venv/bin/python run.py
-```
-- Opens on `http://0.0.0.0:8000` (Swagger docs at `http://localhost:8000/docs`).
-- Even if local MongoDB or Redis isn't running, development mode automatically boots with in-memory storage and starter hobby profiles + group squads!
+### All 3 Auth Modes Included (100% Free):
+1. **Continue with Google (Firebase Auth)**: `POST /api/v1/auth/firebase` — verifies Firebase RS256 ID tokens against Google's official rotating X.509 public certificates (`FIREBASE_PROJECT_ID=awalk-145dc`) with **zero service-account private key JSON required**! Automatically links existing email accounts too.
+2. **Email + Password**: `POST /api/v1/auth/register` & `POST /api/v1/auth/email-login` (PBKDF2-SHA256 + HS256 JWT).
+3. **Continue as Guest**: `POST /api/v1/auth/guest` (instant 1-tap trial).
 
 ---
 
-## 2. Host on Render for Free (~5 Minutes)
+## 1. Host Backend on Render for Free (~5 Minutes)
 
-### Step A — Free MongoDB Atlas Cluster
-1. Go to https://www.mongodb.com/cloud/atlas/register and create a free **M0** cluster (or create an `afterphive` database on your existing Atlas cluster!).
-2. Under **Network Access**, ensure `0.0.0.0/0` (Allow Access from Anywhere) is enabled so Render can connect.
-3. Copy your connection string (`mongodb+srv://<user>:<password>@<cluster>.mongodb.net/?retryWrites=true&w=majority`).
-
-### Step B — Deploy on Render
-1. Push `afterphive-backend` to GitHub (notice `.gitignore` keeps `.env` safe and private).
-2. On https://dashboard.render.com → **New + → Web Service** → connect your repo:
-   - **Runtime**: `Python 3`
+1. Create a free **MongoDB Atlas M0** cluster (or use your existing Atlas cluster; it creates an `afterphive` database automatically) and allow `0.0.0.0/0` under **Network Access**.
+2. Push `afterphive-backend` to GitHub.
+3. On **Render → New + → Web Service**:
    - **Build Command**: `pip install -r requirements.txt`
    - **Start Command**: `uvicorn main:app --host 0.0.0.0 --port $PORT`
    - **Instance Type**: `Free`
    - **Health Check Path**: `/health`
-3. Under **Environment Variables**, add:
+4. Set **Environment Variables**:
    - `PYTHON_VERSION` = `3.12.8`
    - `ENVIRONMENT` = `production`
    - `MONGODB_URI` = *(your MongoDB Atlas URI)*
    - `MONGODB_DB_NAME` = `afterphive`
+   - `FIREBASE_PROJECT_ID` = `awalk-145dc`
    - `JWT_SECRET` = *(any long random 40+ character string)*
    - `SEED_DEMO_PROFILES` = `true`
-4. Click **Create Web Service** and verify `https://<your-service>.onrender.com/health` returns `"status": "healthy"`.
 
 ---
 
-## 3. Point Flutter App & Build Release `.apk`
+## 2. Enable Firebase Google Sign-In & Build Release `.apk`
 
-1. Update `Afterphive/afterphive/lib/config.dart`:
+1. In **Firebase Console** (`afterphive` project):
+   - Under **Authentication → Sign-in method**, enable **Google**.
+   - Register Android app with package name **`com.afterphive.app`**, add your signing **SHA-1** (`cd afterphive/android && ./gradlew signingReport`), and place the downloaded **`google-services.json`** inside `Afterphive/afterphive/android/app/google-services.json` *(Gradle automatically detects and activates it!)*.
+   - *(Optional for iOS)*: Register iOS app in Firebase, download **`GoogleService-Info.plist`** into `Afterphive/afterphive/ios/Runner/GoogleService-Info.plist`, and add your `REVERSED_CLIENT_ID` URL scheme to `ios/Runner/Info.plist`.
+   - *(Optional)*: Paste your Web Client ID (`client_type: 3` from `google-services.json`) into `googleWebClientId` in `Afterphive/afterphive/lib/config.dart`.
+2. Update `productionRenderUrl` in `Afterphive/afterphive/lib/config.dart`:
    ```dart
-   const String defaultBaseUrl = 'https://<your-service>.onrender.com/api/v1';
+   const String productionRenderUrl = 'https://<your-service>.onrender.com/api/v1';
    ```
-2. Build the Android APK:
+3. Build the release APK:
    ```bash
    cd ../afterphive
    flutter build apk --release
    ```
-3. Share `build/app/outputs/flutter-apk/app-release.apk` with your friends!
+4. Share `build/app/outputs/flutter-apk/app-release.apk` with your friends!

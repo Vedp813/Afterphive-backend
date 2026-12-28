@@ -42,6 +42,15 @@ async def email_login(req: jwt_service.EmailLoginRequest):
 
 
 @router.post(
+    "/firebase",
+    response_model=jwt_service.AuthTokensResponse,
+    summary="Sign in or Register with Firebase ID Token (Google Sign-In / Firebase Auth)",
+)
+async def firebase_login(req: jwt_service.FirebaseLoginRequest):
+    return await jwt_service.login_with_firebase_token(req)
+
+
+@router.post(
     "/guest",
     response_model=jwt_service.AuthTokensResponse,
     status_code=status.HTTP_201_CREATED,

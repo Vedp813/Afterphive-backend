@@ -188,6 +188,79 @@ class TestAfterPhiveBackend(unittest.TestCase):
             self.assertEqual(new_grp.status_code, 201)
             self.assertEqual(new_grp.json()["member_count"], 2)
 
+            # 10. Firebase RS256 X.509 Google Sign-In verification + account linking!
+            import datetime as dt
+            import jwt
+            from cryptography import x509
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import rsa
+            from cryptography.x509.oid import NameOID
+            import common.util.firebase_verify as fb_mod
+
+            private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "firebase-test")])
+            now_utc = dt.datetime.now(dt.timezone.utc)
+            cert = (
+                x509.CertificateBuilder()
+                .subject_name(subject)
+                .issuer_name(issuer)
+                .public_key(private_key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now_utc - dt.timedelta(minutes=5))
+                .not_valid_after(now_utc + dt.timedelta(hours=1))
+                .sign(private_key, hashes.SHA256())
+            )
+            cert_pem = cert.public_bytes(serialization.Encoding.PEM).decode("utf-8")
+            fb_mod._cert_cache = ({"test-kid-1": cert_pem}, now_utc.timestamp() + 3600)
+
+            fb_id_token = jwt.encode(
+                {
+                    "iss": f"https://securetoken.google.com/{fb_mod.FIREBASE_PROJECT_ID}",
+                    "aud": fb_mod.FIREBASE_PROJECT_ID,
+                    "sub": "firebase_google_uid_ved",
+                    "user_id": "firebase_google_uid_ved",
+                    "email": "ved@afterphive.app",
+                    "name": "Ved Patel",
+                    "iat": int(now_utc.timestamp()),
+                    "exp": int(now_utc.timestamp()) + 1800,
+                },
+                private_key,
+                algorithm="RS256",
+                headers={"kid": "test-kid-1"},
+            )
+
+            fb_res = client.post(
+                "/api/v1/auth/firebase",
+                json={"id_token": fb_id_token, "city": "Bengaluru"},
+            )
+            self.assertEqual(fb_res.status_code, 200, fb_res.text)
+            # Links seamlessly to Ved's existing account!
+            self.assertEqual(fb_res.json()["user"]["id"], uid_a)
+
+            # Also creates a brand-new user when signing in with a fresh Google account
+            fb_new_token = jwt.encode(
+                {
+                    "iss": f"https://securetoken.google.com/{fb_mod.FIREBASE_PROJECT_ID}",
+                    "aud": fb_mod.FIREBASE_PROJECT_ID,
+                    "sub": "firebase_google_uid_friend",
+                    "user_id": "firebase_google_uid_friend",
+                    "email": "friend@gmail.com",
+                    "name": "Riya Friend",
+                    "iat": int(now_utc.timestamp()),
+                    "exp": int(now_utc.timestamp()) + 1800,
+                },
+                private_key,
+                algorithm="RS256",
+                headers={"kid": "test-kid-1"},
+            )
+            fb_new_res = client.post(
+                "/api/v1/auth/firebase",
+                json={"id_token": fb_new_token, "city": "Mumbai"},
+            )
+            self.assertEqual(fb_new_res.status_code, 200, fb_new_res.text)
+            self.assertEqual(fb_new_res.json()["user"]["email"], "friend@gmail.com")
+            self.assertEqual(fb_new_res.json()["user"]["name"], "Riya Friend")
+
 
 if __name__ == "__main__":
     unittest.main()

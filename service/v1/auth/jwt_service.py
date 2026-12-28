@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import HTTPException, status
 from pydantic import BaseModel, EmailStr, Field
 
+from common.util.firebase_verify import verify_firebase_id_token
 from common.util.jwt_auth import (
     create_jwt_token,
     decode_jwt_token,
@@ -41,6 +42,12 @@ class GuestLoginRequest(BaseModel):
 
 class JwtRefreshRequest(BaseModel):
     refresh_token: str
+
+
+class FirebaseLoginRequest(BaseModel):
+    id_token: str = Field(..., min_length=10)
+    city: Optional[str] = Field(default="Bengaluru")
+    name: Optional[str] = Field(default=None, max_length=60)
 
 
 class AuthTokensResponse(BaseModel):
@@ -175,4 +182,60 @@ async def refresh_jwt_tokens(req: JwtRefreshRequest) -> AuthTokensResponse:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User account not found.",
         )
+    return _issue_auth_response(user)
+
+
+async def login_with_firebase_token(req: FirebaseLoginRequest) -> AuthTokensResponse:
+    decoded = await verify_firebase_id_token(req.id_token)
+    fb_uid = str(decoded.get("user_id") or decoded.get("sub") or "").strip()
+    email = str(decoded.get("email") or f"{fb_uid}@firebase.afterphive.app").strip().lower()
+    display_name = (
+        (req.name or "").strip()
+        or str(decoded.get("name") or "").strip()
+        or email.split("@")[0].replace(".", " ").title()
+        or "Member"
+    )
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    # 1. Match by firebase_uid first
+    user = await users_collection.find_one({"firebase_uid": fb_uid})
+
+    # 2. Or link existing account with the same email!
+    if not user and email:
+        user = await users_collection.find_one({"email": email})
+        if user:
+            if "id" not in user:
+                user["id"] = str(user["_id"])
+            await users_collection.update_one(
+                {"id": user["id"]},
+                {"$set": {"firebase_uid": fb_uid, "updated_at": now_iso}},
+            )
+            user["firebase_uid"] = fb_uid
+
+    # 3. Or create a fresh AfterPhive account for this Google/Firebase user
+    if not user:
+        uid = uuid.uuid4().hex[:24]
+        user = {
+            "_id": uid,
+            "id": uid,
+            "firebase_uid": fb_uid,
+            "email": email,
+            "password_hash": "",
+            "name": display_name[:60],
+            "bio": "",
+            "city": (req.city or "Bengaluru").strip() or "Bengaluru",
+            "hobbies": [],
+            "skill_level": "Casual / Just for Fun",
+            "availability": ["Weekday Evenings (5–9 PM)"],
+            "looking_for": ["1-on-1 Buddy", "Group Squads"],
+            "avatar_emoji": "🏸",
+            "avatar_color": "#FF6B4A",
+            "onboarding_completed": False,
+            "is_guest": False,
+            "is_demo": False,
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+        await users_collection.insert_one(user)
+
     return _issue_auth_response(user)
