@@ -343,13 +343,20 @@ class TestAfterPhiveBackend(unittest.TestCase):
             self.assertEqual(upgraded_res.json()["user"]["photos"], [tiny_jpeg])
             u1_headers = {"Authorization": f"Bearer {upgraded_res.json()['access_token']}"}
 
-            # Now matching succeeds!
+            # Now matching via regular Like (no Opening Note) succeeds and starts with 0 messages (New Match)!
+            compatible_demo = next(c for c in items if c["shared_hobbies"])
             upgraded_like = client.post(
                 "/api/v1/discover/swipe",
                 headers=u1_headers,
-                json={"target_user_id": items[1]["id"], "action": "like"},
+                json={"target_user_id": compatible_demo["id"], "action": "like"},
             )
             self.assertEqual(upgraded_like.status_code, 200)
+            self.assertTrue(upgraded_like.json()["matched"])
+            new_dm_id = upgraded_like.json()["conversation_id"]
+            dm_msgs = client.get(f"/api/v1/chats/{new_dm_id}/messages", headers=u1_headers)
+            self.assertEqual(len(dm_msgs.json()["items"]), 0)
+            matches_u1 = client.get("/api/v1/discover/matches", headers=u1_headers).json()["items"]
+            self.assertGreaterEqual(sum(1 for m in matches_u1 if m["has_messages"] is False), 3)
 
             # 3. Meetup Plan Spot Cap (2 spots) + Auto-Waitlist Promotion!
             u2 = client.post(

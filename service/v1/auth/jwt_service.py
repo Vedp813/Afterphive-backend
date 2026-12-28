@@ -194,7 +194,7 @@ async def login_as_guest(req: GuestLoginRequest) -> AuthTokensResponse:
         "email": email,
         "password_hash": "",
         "name": name,
-        "bio": "Down for evening sports, walks & spontaneous hangouts after 5!",
+        "bio": "",
         "city": (req.city or "Bengaluru").strip() or "Bengaluru",
         "hobbies": hobbies,
         "skill_level": "Casual / Just for Fun",

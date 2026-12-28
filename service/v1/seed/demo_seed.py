@@ -1003,6 +1003,7 @@ async def ensure_starter_likes_for_user(user: Dict[str, Any]) -> None:
                 "description": "",
                 "creator_id": buddy_id,
                 "member_ids": [uid, buddy_id],
+                "has_messages": True,
                 "last_message_text": f"📅 Plan: After-Work {focus} Session",
                 "last_message_at": now_iso,
                 "created_at": yesterday_iso,
@@ -1066,6 +1067,81 @@ async def ensure_starter_likes_for_user(user: Dict[str, Any]) -> None:
                     },
                     "created_at": (now_dt - timedelta(minutes=8)).isoformat(),
                 }
+            )
+
+    # 3. Also seed 3 unmessaged 'New Matches' (0 messages!) so the top New Matches story row can be tested immediately!
+    used_demo_ids = set(already_swiped_ids) | invite_ids | ({str(buddy["id"])} if buddy else set())
+    silent_buddies = [d for d in ranked if str(d["id"]) not in used_demo_ids][:3]
+    yesterday_iso = (now_dt - timedelta(days=1)).isoformat()
+    for s_idx, s_buddy in enumerate(silent_buddies):
+        sb_id = str(s_buddy["id"])
+        sb_shared = [h for h in (s_buddy.get("hobbies") or []) if h.lower() in my_hobbies]
+        sb_focus = sb_shared[0] if sb_shared else (s_buddy.get("hobbies") or ["Evening Walk"])[0]
+        sb_pair_key = ":".join(sorted([uid, sb_id]))
+
+        await swipes_collection.update_one(
+            {"swiper_id": uid, "target_id": sb_id},
+            {
+                "$setOnInsert": {
+                    "_id": f"sw_{uid}_{sb_id}",
+                    "id": f"sw_{uid}_{sb_id}",
+                    "swiper_id": uid,
+                    "target_id": sb_id,
+                    "action": "like",
+                    "note": "",
+                    "hobby_focus": sb_focus,
+                    "is_starter_seed": True,
+                    "created_at": yesterday_iso,
+                }
+            },
+            upsert=True,
+        )
+
+        existing_sb_conv = await conversations_collection.find_one(
+            {"type": "direct", "pair_key": sb_pair_key}
+        )
+        if not existing_sb_conv:
+            sb_conv_id = f"dm_{uuid.uuid4().hex[:20]}"
+            sb_ts = (now_dt - timedelta(minutes=2 + s_idx)).isoformat()
+            await conversations_collection.insert_one(
+                {
+                    "_id": sb_conv_id,
+                    "id": sb_conv_id,
+                    "type": "direct",
+                    "is_public": False,
+                    "is_demo": True,
+                    "has_messages": False,
+                    "pair_key": sb_pair_key,
+                    "title": "",
+                    "hobby": sb_focus,
+                    "shared_hobbies": sb_shared or [sb_focus],
+                    "emoji": emoji_for_hobby(sb_focus),
+                    "city": s_buddy.get("city") or user.get("city") or "Nearby",
+                    "description": "",
+                    "creator_id": sb_id,
+                    "member_ids": [uid, sb_id],
+                    "last_message_text": "",
+                    "last_message_at": sb_ts,
+                    "created_at": sb_ts,
+                    "updated_at": sb_ts,
+                }
+            )
+            sb_match_id = f"mt_{uuid.uuid4().hex[:20]}"
+            await matches_collection.update_one(
+                {"pair_key": sb_pair_key},
+                {
+                    "$setOnInsert": {
+                        "_id": sb_match_id,
+                        "id": sb_match_id,
+                        "pair_key": sb_pair_key,
+                        "user_ids": [uid, sb_id],
+                        "shared_hobbies": sb_shared or [sb_focus],
+                        "match_score": 88 - (s_idx * 2),
+                        "conversation_id": sb_conv_id,
+                        "created_at": sb_ts,
+                    }
+                },
+                upsert=True,
             )
 
     # Auto-join 1 compatible public squad if the user isn't in any group yet

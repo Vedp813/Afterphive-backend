@@ -275,7 +275,8 @@ async def ensure_direct_conversation_for_match(
         "description": "",
         "creator_id": uid_a,
         "member_ids": [uid_a, uid_b],
-        "last_message_text": "Matched on AfterPhive! Say hi 👋",
+        "has_messages": False,
+        "last_message_text": "",
         "last_message_at": now_iso,
         "created_at": now_iso,
         "updated_at": now_iso,
@@ -306,7 +307,14 @@ async def _append_system_or_opening_message(
     await messages_collection.insert_one(msg_doc)
     await conversations_collection.update_one(
         {"id": conversation_id},
-        {"$set": {"last_message_text": text, "last_message_at": now_iso, "updated_at": now_iso}},
+        {
+            "$set": {
+                "has_messages": True,
+                "last_message_text": text,
+                "last_message_at": now_iso,
+                "updated_at": now_iso,
+            }
+        },
     )
     await ws_manager.broadcast(conversation_id, {"event": "message_created", "data": msg_doc})
 
@@ -444,7 +452,7 @@ async def perform_swipe(
     else:
         match_doc = existing_match
 
-    # Drop any Spark opening notes into the 1-on-1 conversation
+    # Drop any Spark opening notes into the 1-on-1 conversation (regular Likes start with 0 messages!)
     existing_msg_count = await messages_collection.count_documents({"conversation_id": conv["id"]})
     if existing_msg_count == 0:
         if reverse_swipe and (reverse_swipe.get("note") or "").strip():
@@ -453,10 +461,6 @@ async def perform_swipe(
             )
         if note_clean:
             await _append_system_or_opening_message(conv["id"], me, note_clean)
-        elif target_user.get("is_demo") and target_user.get("welcome_reply") and not reverse_swipe:
-            await _append_system_or_opening_message(
-                conv["id"], target_user, str(target_user["welcome_reply"])
-            )
 
     partner_card = serialize_user(target_user, include_private=False)
     partner_card.update(comp)
@@ -560,6 +564,7 @@ async def get_who_liked_you(me: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 async def list_user_matches(me: Dict[str, Any]) -> List[Dict[str, Any]]:
     my_id = str(me["id"])
+    await ensure_starter_likes_for_user(me)
     blocked_ids = await _get_blocked_ids(my_id)
     matches = (
         await matches_collection.find({"user_ids": my_id})
@@ -577,10 +582,16 @@ async def list_user_matches(me: Dict[str, Any]) -> List[Dict[str, Any]]:
             continue
         partner_card = serialize_user(partner_doc)
         partner_card.update(compute_compatibility(me, partner_doc))
+        conv_id = str(m.get("conversation_id") or "")
+        has_msgs = False
+        if conv_id:
+            first_msg = await messages_collection.find_one({"conversation_id": conv_id})
+            has_msgs = first_msg is not None
         items.append(
             {
                 "match_id": m.get("id"),
-                "conversation_id": m.get("conversation_id"),
+                "conversation_id": conv_id,
+                "has_messages": has_msgs,
                 "shared_hobbies": m.get("shared_hobbies") or partner_card.get("shared_hobbies") or [],
                 "match_score": m.get("match_score") or partner_card.get("match_score"),
                 "created_at": m.get("created_at"),

@@ -105,10 +105,19 @@ async def _hydrate_conversation(conv: Dict[str, Any], viewer: Dict[str, Any]) ->
     else:
         notif_mode = "plans_only"
 
+    if conv_type == "group":
+        has_messages = True
+    elif "has_messages" in conv:
+        has_messages = bool(conv.get("has_messages"))
+    else:
+        first_msg = await messages_collection.find_one({"conversation_id": str(conv["id"])})
+        has_messages = first_msg is not None
+
     return {
         "id": str(conv["id"]),
         "type": conv_type,
         "is_public": bool(conv.get("is_public", False)),
+        "has_messages": has_messages,
         "title": title or "Hobby Chat",
         "hobby": group_hobby,
         "shared_hobbies": conv.get("shared_hobbies") or ([group_hobby] if group_hobby else []),
@@ -202,7 +211,8 @@ async def start_or_get_direct_chat(me: Dict[str, Any], target_user_id: str) -> D
         "description": "",
         "creator_id": my_id,
         "member_ids": [my_id, target_id],
-        "last_message_text": "Chat started! Plan a session 👋",
+        "has_messages": False,
+        "last_message_text": "",
         "last_message_at": now_iso,
         "created_at": now_iso,
         "updated_at": now_iso,
@@ -529,6 +539,7 @@ async def send_message(
     await messages_collection.insert_one(msg_doc)
 
     update_fields: Dict[str, Any] = {
+        "has_messages": True,
         "last_message_text": text,
         "last_message_at": now_iso,
         "updated_at": now_iso,
@@ -607,7 +618,11 @@ async def _simulate_demo_buddy_reply(
         await asyncio.sleep(1.2)
 
         hobby = conv.get("hobby") or "a session"
+        custom_welcome = (demo_user.get("welcome_reply") or "").strip()
         replies = [
+            custom_welcome
+            if custom_welcome
+            else f"Hey! Awesome match — 6:30 PM works great for {hobby}!",
             f"Sounds great! 6:30 PM works really well for {hobby} — feel free to tap 'Plan' below to drop an invite card!",
             f"Awesome, let's lock it in! Do you have a favorite spot around {demo_user.get('city', 'town')}?",
             "Count me in! Looking forward to catching up after 5.",
@@ -630,7 +645,13 @@ async def _simulate_demo_buddy_reply(
         await messages_collection.insert_one(reply_doc)
         await conversations_collection.update_one(
             {"id": conversation_id},
-            {"$set": {"last_message_text": reply_text, "last_message_at": now_iso}},
+            {
+                "$set": {
+                    "has_messages": True,
+                    "last_message_text": reply_text,
+                    "last_message_at": now_iso,
+                }
+            },
         )
         clean_reply = {k: v for k, v in reply_doc.items() if k != "_id"}
         await ws_manager.broadcast(
