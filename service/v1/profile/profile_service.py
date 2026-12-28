@@ -1,0 +1,123 @@
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+from fastapi import HTTPException
+from pydantic import BaseModel, Field
+
+from config.db.mongo_db import blocks_collection, reports_collection, users_collection
+from service.v1.hobbies.catalog import emoji_for_hobby, serialize_user
+from service.v1.matching.matching_service import compute_compatibility
+
+
+class UpdateProfileRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    bio: Optional[str] = Field(default=None, max_length=320)
+    city: Optional[str] = Field(default=None, max_length=80)
+    hobbies: Optional[List[str]] = None
+    skill_level: Optional[str] = Field(default=None, max_length=50)
+    availability: Optional[List[str]] = None
+    looking_for: Optional[List[str]] = None
+    avatar_emoji: Optional[str] = Field(default=None, max_length=8)
+    avatar_color: Optional[str] = Field(default=None, max_length=16)
+    onboarding_completed: Optional[bool] = None
+
+
+class SafetyActionRequest(BaseModel):
+    target_user_id: str
+    reason: Optional[str] = Field(default="Inappropriate behavior", max_length=200)
+    details: Optional[str] = Field(default="", max_length=600)
+
+
+async def update_my_profile(me: Dict[str, Any], req: UpdateProfileRequest) -> Dict[str, Any]:
+    my_id = str(me["id"])
+    updates: Dict[str, Any] = {"updated_at": datetime.now(timezone.utc).isoformat()}
+
+    if req.name is not None:
+        updates["name"] = req.name.strip()
+    if req.bio is not None:
+        updates["bio"] = req.bio.strip()
+    if req.city is not None:
+        updates["city"] = req.city.strip() or "Nearby"
+    if req.hobbies is not None:
+        seen = set()
+        cleaned: List[str] = []
+        for h in req.hobbies:
+            val = (h or "").strip()
+            if val and val.lower() not in seen:
+                seen.add(val.lower())
+                cleaned.append(val[:40])
+        updates["hobbies"] = cleaned[:20]
+        if cleaned and not req.avatar_emoji and (me.get("avatar_emoji") in (None, "", "⚡")):
+            updates["avatar_emoji"] = emoji_for_hobby(cleaned[0])
+        if cleaned:
+            updates["onboarding_completed"] = True
+    if req.skill_level is not None:
+        updates["skill_level"] = req.skill_level.strip()
+    if req.availability is not None:
+        updates["availability"] = [a.strip() for a in req.availability if a.strip()]
+    if req.looking_for is not None:
+        updates["looking_for"] = [x.strip() for x in req.looking_for if x.strip()]
+    if req.avatar_emoji is not None and req.avatar_emoji.strip():
+        updates["avatar_emoji"] = req.avatar_emoji.strip()
+    if req.avatar_color is not None and req.avatar_color.strip():
+        updates["avatar_color"] = req.avatar_color.strip()
+    if req.onboarding_completed is not None:
+        updates["onboarding_completed"] = req.onboarding_completed
+
+    await users_collection.update_one({"id": my_id}, {"$set": updates})
+    updated = await users_collection.find_one({"id": my_id})
+    return serialize_user(updated or {**me, **updates}, include_private=True)
+
+
+async def get_user_profile(viewer: Dict[str, Any], target_user_id: str) -> Dict[str, Any]:
+    target = await users_collection.find_one({"id": target_user_id})
+    if not target:
+        raise HTTPException(status_code=404, detail="User profile not found.")
+    card = serialize_user(target, include_private=(str(viewer["id"]) == str(target["id"])))
+    if str(viewer["id"]) != str(target["id"]):
+        card.update(compute_compatibility(viewer, target))
+    return card
+
+
+async def block_user(me: Dict[str, Any], req: SafetyActionRequest) -> Dict[str, Any]:
+    my_id = str(me["id"])
+    target_id = req.target_user_id.strip()
+    if not target_id or target_id == my_id:
+        raise HTTPException(status_code=400, detail="Invalid user to block.")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    await blocks_collection.update_one(
+        {"blocker_id": my_id, "blocked_id": target_id},
+        {
+            "$set": {
+                "blocker_id": my_id,
+                "blocked_id": target_id,
+                "reason": (req.reason or "").strip(),
+                "created_at": now_iso,
+            }
+        },
+        upsert=True,
+    )
+    return {"blocked": True, "target_user_id": target_id}
+
+
+async def report_user(me: Dict[str, Any], req: SafetyActionRequest) -> Dict[str, Any]:
+    my_id = str(me["id"])
+    target_id = req.target_user_id.strip()
+    if not target_id or target_id == my_id:
+        raise HTTPException(status_code=400, detail="Invalid user to report.")
+
+    rep_id = f"rep_{uuid.uuid4().hex[:18]}"
+    await reports_collection.insert_one(
+        {
+            "_id": rep_id,
+            "id": rep_id,
+            "reporter_id": my_id,
+            "target_user_id": target_id,
+            "reason": (req.reason or "Reported").strip(),
+            "details": (req.details or "").strip(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+    return {"reported": True, "report_id": rep_id}

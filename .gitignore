@@ -1,0 +1,10 @@
+.env
+.venv/
+venv/
+__pycache__/
+__scratch_pad/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.idea/
+.DS_Store
