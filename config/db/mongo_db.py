@@ -255,6 +255,30 @@ class InMemoryAsyncCollection:
                 matched += 1
         return SimpleNamespace(matched_count=matched, modified_count=matched)
 
+    async def find_one_and_update(
+        self,
+        query: Dict[str, Any],
+        update: Dict[str, Any],
+        upsert: bool = False,
+        return_document: Any = True,
+    ) -> Optional[Dict[str, Any]]:
+        for doc in self._docs:
+            if _matches_query(doc, query):
+                before = copy.deepcopy(doc)
+                self._apply_update(doc, update, is_insert=False)
+                return copy.deepcopy(doc) if return_document else before
+        if upsert:
+            new_doc: Dict[str, Any] = {
+                k: copy.deepcopy(v)
+                for k, v in query.items()
+                if not k.startswith("$") and not isinstance(v, dict)
+            }
+            new_doc.setdefault("_id", uuid.uuid4().hex[:24])
+            self._apply_update(new_doc, update, is_insert=True)
+            self._docs.append(new_doc)
+            return copy.deepcopy(new_doc) if return_document else None
+        return None
+
     async def delete_one(self, query: Dict[str, Any]) -> SimpleNamespace:
         for idx, doc in enumerate(self._docs):
             if _matches_query(doc, query):
@@ -333,6 +357,9 @@ conversations_collection = afterphive_db["conversations"]
 messages_collection = afterphive_db["messages"]
 reports_collection = afterphive_db["reports"]
 blocks_collection = afterphive_db["blocks"]
+group_invites_collection = afterphive_db["group_invites"]
+password_resets_collection = afterphive_db["password_resets"]
+vouch_events_collection = afterphive_db["vouch_events"]
 
 # Legacy collections kept for MojoAuth backward compatibility
 community_membership_collection = afterphive_db["community_membership"]

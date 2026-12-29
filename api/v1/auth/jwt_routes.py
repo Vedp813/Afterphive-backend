@@ -81,3 +81,34 @@ async def refresh_jwt(req: jwt_service.JwtRefreshRequest):
 @router.get("/me", summary="Get currently authenticated user profile")
 async def get_me(current_user: Dict[str, Any] = Depends(get_current_user)):
     return serialize_user(current_user, include_private=True)
+
+
+@router.post("/forgot-password", summary="Request a 6-digit password reset code")
+async def forgot_password(req: jwt_service.ForgotPasswordRequest):
+    await rate_limiter(
+        uid=str(req.email).lower(),
+        func_name="forgot_password",
+        time_window=300,
+        max_requests=5,
+    )
+    return await jwt_service.request_password_reset(req)
+
+
+@router.post(
+    "/reset-password",
+    response_model=jwt_service.AuthTokensResponse,
+    summary="Reset password with 6-digit code and sign in",
+)
+async def reset_password(req: jwt_service.ResetPasswordRequest):
+    await rate_limiter(
+        uid=str(req.email).lower(),
+        func_name="reset_password",
+        time_window=300,
+        max_requests=8,
+    )
+    return await jwt_service.confirm_password_reset(req)
+
+
+@router.delete("/account", summary="Permanently delete user account and associated personal data")
+async def delete_account(current_user: Dict[str, Any] = Depends(get_current_user)):
+    return await jwt_service.delete_my_account(current_user)

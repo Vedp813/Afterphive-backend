@@ -13,16 +13,21 @@ from config.db.mongo_db import (
     swipes_collection,
     users_collection,
 )
-from service.v1.hobbies.catalog import emoji_for_hobby, serialize_user
-from service.v1.location.cities import compute_city_proximity
+from service.v1.hobbies.catalog import (
+    CANONICAL_HOBBY_NAMES,
+    clean_hobby_list,
+    emoji_for_hobby,
+    serialize_user,
+)
+from service.v1.location.cities import compute_city_proximity, extract_neighborhood
 from service.v1.notifications.push_service import notify_user
 from service.v1.realtime.ws_manager import ws_manager
 from service.v1.seed.demo_seed import (
     ensure_starter_likes_for_user,
+    is_demo_seeding_enabled,
     reset_demo_swipes_for_user,
     seed_starter_community_if_enabled,
 )
-
 
 DAILY_LIKES_LIMIT = 10
 AFTERPHIVE_RESET_HOUR_LOCAL = 17  # 5:00 PM local time ("AfterPhive Drop")
@@ -33,6 +38,17 @@ class SwipeRequest(BaseModel):
     action: str = Field(..., pattern="^(pass|like|spark)$")
     note: Optional[str] = Field(default=None, max_length=240)
     hobby_focus: Optional[str] = Field(default=None, max_length=50)
+
+
+def current_5pm_window_id(tz_offset_minutes: int = 0) -> int:
+    """
+    Zero-cron lazy 5:00 PM local quota window ID (YYYYMMDD of the 5 PM-shifted day).
+    Eliminates 5:00 PM batch UPDATE write storms across millions of user documents.
+    """
+    clamped_offset = max(-720, min(840, int(tz_offset_minutes or 0)))
+    local_now = datetime.now(timezone.utc) + timedelta(minutes=clamped_offset)
+    shifted = local_now - timedelta(hours=AFTERPHIVE_RESET_HOUR_LOCAL)
+    return int(shifted.strftime("%Y%m%d"))
 
 
 def afterphive_cycle_bounds_utc(tz_offset_minutes: int = 0) -> Tuple[datetime, datetime, int]:
@@ -80,42 +96,58 @@ async def get_daily_likes_status(
     tz_offset_minutes: int = 0,
 ) -> Dict[str, Any]:
     """
-    Count outgoing 'like'/'spark' swipes in the current 5:00 PM local AfterPhive cycle.
-    Passes and accepting incoming Play Invites are always free.
+    O(1) Zero-Cron Lazy 5:00 PM Quota Engine:
+    Reads (daily_likes_used, likes_window_id) from user doc. If current_window_id > stored_window_id,
+    returns 0 used with zero DB writes! Falls back gracefully for legacy pre-v2.0 user docs.
     """
     cycle_start_utc, next_reset_utc, seconds_until_reset = afterphive_cycle_bounds_utc(
         tz_offset_minutes
     )
-    liked_docs = await swipes_collection.find(
-        {"swiper_id": user_id, "action": {"$in": ["like", "spark"]}}
-    ).to_list(length=500)
+    win_id = current_5pm_window_id(tz_offset_minutes)
 
-    used_in_cycle = 0
-    for d in liked_docs:
-        if d.get("is_invite_accept") or d.get("is_starter_seed"):
-            continue
-        created_dt = _parse_iso_utc(d.get("created_at"))
-        if created_dt and created_dt >= cycle_start_utc:
-            used_in_cycle += 1
+    user_doc = await users_collection.find_one({"id": user_id})
+    stored_win = int((user_doc or {}).get("likes_window_id") or 0)
+
+    if stored_win > 0:
+        if win_id > stored_win:
+            used_in_cycle = 0
+        else:
+            used_in_cycle = max(0, int((user_doc or {}).get("daily_likes_used") or 0))
+    else:
+        liked_docs = await swipes_collection.find(
+            {"swiper_id": user_id, "action": {"$in": ["like", "spark"]}}
+        ).to_list(length=500)
+        used_in_cycle = 0
+        for d in liked_docs:
+            if d.get("is_invite_accept") or d.get("is_starter_seed"):
+                continue
+            created_dt = _parse_iso_utc(d.get("created_at"))
+            if created_dt and created_dt >= cycle_start_utc:
+                used_in_cycle += 1
 
     return {
         "daily_likes_limit": DAILY_LIKES_LIMIT,
         "daily_likes_used": used_in_cycle,
         "daily_likes_remaining": max(0, DAILY_LIKES_LIMIT - used_in_cycle),
+        "likes_window_id": win_id,
         "next_reset_at": next_reset_utc.isoformat(),
         "seconds_until_reset": seconds_until_reset,
     }
 
 
 def compute_compatibility(me: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, Any]:
-    my_hobbies_raw: List[str] = [str(h).strip() for h in (me.get("hobbies") or []) if str(h).strip()]
-    cand_hobbies_raw: List[str] = [str(h).strip() for h in (candidate.get("hobbies") or []) if str(h).strip()]
+    """
+    Weighted 4-pillar compatibility & anti-spam quality ranking:
+      (shared_hobbies * 0.45) + (proximity * 0.25) + (availability * 0.15) + (completeness_reliability * 0.15)
+    Prevents empty 0-bio / garbage-hobby spam accounts from ranking at 86% above genuine local players.
+    """
+    my_hobbies_raw = clean_hobby_list([str(h) for h in (me.get("hobbies") or [])])
+    cand_hobbies_raw = clean_hobby_list([str(h) for h in (candidate.get("hobbies") or [])])
 
     my_lower = {h.lower(): h for h in my_hobbies_raw}
     shared_hobbies: List[str] = [h for h in cand_hobbies_raw if h.lower() in my_lower]
 
     my_avail = set(me.get("availability") or [])
-    cand_avail = set(candidate.get("availability") or [])
     shared_avail = [slot for slot in (candidate.get("availability") or []) if slot in my_avail]
 
     my_city = (me.get("city") or "").strip()
@@ -123,18 +155,81 @@ def compute_compatibility(me: Dict[str, Any], candidate: Dict[str, Any]) -> Dict
     city_tier, distance_km, distance_label = compute_city_proximity(my_city, cand_city)
     same_city = city_tier == 0
 
-    # Base score + weighted boosts
-    score = 48
-    if shared_hobbies:
-        score += min(34, 16 + (len(shared_hobbies) - 1) * 9)
-    if shared_avail:
-        score += min(10, 6 + (len(shared_avail) - 1) * 4)
-    if same_city:
-        score += 8
-    elif city_tier == 1 and distance_km <= 250:
-        score += 4
+    my_area = extract_neighborhood(my_city).lower()
+    cand_area = extract_neighborhood(cand_city).lower()
+    same_area = bool(same_city and my_area and cand_area and my_area == cand_area)
+
+    # 1. Shared hobbies pillar (0.45)
+    n_shared = len(shared_hobbies)
+    if n_shared >= 3:
+        hobbies_score = 1.0
+    elif n_shared == 2:
+        hobbies_score = 0.88
+    elif n_shared == 1:
+        hobbies_score = 0.70
+    else:
+        hobbies_score = 0.15
+
+    # 2. Neighborhood & city proximity pillar (0.25)
+    if same_area:
+        proximity_score = 1.0
+    elif same_city:
+        proximity_score = 0.92
+    elif city_tier == 1:
+        if distance_km <= 250:
+            proximity_score = 0.68
+        elif distance_km <= 1000:
+            proximity_score = 0.48
+        else:
+            proximity_score = 0.32
+    else:
+        proximity_score = 0.25
+
+    # 3. Availability overlap pillar (0.15)
+    if len(shared_avail) >= 2:
+        avail_score = 1.0
+    elif len(shared_avail) == 1:
+        avail_score = 0.80
+    else:
+        avail_score = 0.25
+
+    # 4. Profile completeness & Show-Up reliability pillar (0.15)
+    bio_len = len((candidate.get("bio") or "").strip())
+    has_photo = len(candidate.get("photos") or []) > 0
+    verified_meetups = int(candidate.get("verified_meetups_count") or 0)
+    show_ups = int(candidate.get("show_up_count") or 0)
+    canon_hobbies = sum(1 for h in cand_hobbies_raw if h.lower() in CANONICAL_HOBBY_NAMES)
+
+    quality_score = 0.0
+    if bio_len >= 24:
+        quality_score += 0.45
+    elif bio_len >= 8:
+        quality_score += 0.22
+    if has_photo or verified_meetups > 0:
+        quality_score += 0.30
+    if canon_hobbies >= 2:
+        quality_score += 0.15
+    elif canon_hobbies == 1:
+        quality_score += 0.08
+    if verified_meetups >= 2 and (show_ups / max(1, verified_meetups)) >= 0.85:
+        quality_score += 0.10
+    quality_score = min(1.0, quality_score)
+
+    weighted = (
+        (hobbies_score * 0.45)
+        + (proximity_score * 0.25)
+        + (avail_score * 0.15)
+        + (quality_score * 0.15)
+    )
+    score = int(round(44 + weighted * 53))
     if me.get("skill_level") and me.get("skill_level") == candidate.get("skill_level"):
-        score += 4
+        score += 2
+
+    # Anti-spam ceiling: incomplete 0-bio, 0-photo, 0-meetup profiles never receive high 80%+ badges
+    is_incomplete_profile = (bio_len < 8 and not has_photo and verified_meetups == 0)
+    if is_incomplete_profile:
+        score = min(score, 66)
+
     score = max(45, min(99, score))
 
     reasons: List[str] = []
@@ -143,9 +238,11 @@ def compute_compatibility(me: Dict[str, Any], candidate: Dict[str, Any]) -> Dict
             reasons.append(f"Both into {shared_hobbies[0]}")
         else:
             reasons.append(f"{len(shared_hobbies)} shared hobbies")
-    if same_city:
+    if same_area and cand_area:
+        reasons.append(f"Both in {extract_neighborhood(cand_city)}")
+    elif same_city:
         city_short = (candidate.get("city") or "Nearby").split("·")[0].strip()
-        reasons.append(f"Near {city_short}")
+        reasons.append(f"In {city_short}")
     elif distance_label:
         reasons.append(distance_label)
     elif shared_avail:
@@ -158,6 +255,7 @@ def compute_compatibility(me: Dict[str, Any], candidate: Dict[str, Any]) -> Dict
         "shared_hobbies": shared_hobbies,
         "shared_availability": shared_avail,
         "match_score": score,
+        "profile_quality_score": round(quality_score, 2),
         "match_reason": " · ".join(reasons[:2]),
         "city_tier": city_tier,
         "distance_km": distance_km,
@@ -189,23 +287,24 @@ async def get_discovery_feed(
     my_swipes = await swipes_collection.find({"swiper_id": my_id}).to_list(length=1000)
     swiped_ids = {str(s.get("target_id")) for s in my_swipes}
 
-    # Check incoming likes so we can highlight if someone sent a Spark Note!
     incoming_swipes = await swipes_collection.find(
         {"target_id": my_id, "action": {"$in": ["like", "spark"]}}
     ).to_list(length=500)
     incoming_map = {str(s.get("swiper_id")): s for s in incoming_swipes}
 
-    all_candidates = await users_collection.find({}).to_list(length=300)
+    all_candidates = await users_collection.find({}).to_list(length=400)
     hobby_q = (hobby_filter or "").strip().lower()
     city_q = (city_filter or "").strip().lower()
 
     results: List[Dict[str, Any]] = []
     for cand in all_candidates:
+        if cand.get("moderation_hidden"):
+            continue
         cid = str(cand.get("id") or cand.get("_id") or "")
         if not cid or cid == my_id or cid in swiped_ids or cid in blocked_ids:
             continue
 
-        cand_hobbies = [str(h) for h in (cand.get("hobbies") or [])]
+        cand_hobbies = clean_hobby_list([str(h) for h in (cand.get("hobbies") or [])])
         if hobby_q and hobby_q != "all":
             if not any(hobby_q in h.lower() for h in cand_hobbies):
                 continue
@@ -224,14 +323,18 @@ async def get_discovery_feed(
         card["incoming_spark_note"] = (inc.get("note") or "") if inc else ""
         results.append(card)
 
-    # Rank strictly by: User's own city -> Nearest cities (50 km distance bands) -> All cities,
-    # and within each geographic band prioritize shared hobbies, real users, and compatibility score!
+    # Rank strictly by:
+    # 1. User's own city -> Nearest cities (50 km bands) -> Global
+    # 2. Shared hobbies + Profile completeness quality gate (empty 0-bio spam accounts rank below complete players!)
+    # 3. Live 'Free Tonight' spontaneous flare boost + incoming likes + weighted match_score
     results.sort(
         key=lambda c: (
             int(c.get("city_tier", 2)) == 0,
             int(c.get("city_tier", 2)) == 1,
             -int(float(c.get("distance_km", 99999.0)) // 50),
             len(c.get("shared_hobbies") or []) > 0,
+            float(c.get("profile_quality_score") or 0.0) >= 0.35,
+            bool(c.get("is_free_tonight")) and float(c.get("profile_quality_score") or 0.0) >= 0.35,
             not bool(c.get("is_demo")),
             bool(c.get("liked_you")),
             int(c.get("match_score") or 0),
@@ -278,6 +381,7 @@ async def ensure_direct_conversation_for_match(
         "has_messages": False,
         "last_message_text": "",
         "last_message_at": now_iso,
+        "last_read_at_by_user": {uid_a: now_iso},
         "created_at": now_iso,
         "updated_at": now_iso,
     }
@@ -332,7 +436,6 @@ async def perform_swipe(
             detail="Invalid swipe target.",
         )
 
-    # Guests can browse and pass freely, but must sign in with Google or Email to match or send notes!
     if me.get("is_guest") and req.action in ("like", "spark"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -340,19 +443,20 @@ async def perform_swipe(
         )
 
     target_user = await users_collection.find_one({"id": target_id})
-    if not target_user:
+    if not target_user or target_user.get("moderation_hidden"):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Profile not found.",
         )
 
-    # Check if target already liked/sparked me (accepting an incoming invite is ALWAYS free!)
     reverse_swipe = await swipes_collection.find_one(
         {"swiper_id": target_id, "target_id": my_id, "action": {"$in": ["like", "spark"]}}
     )
     is_accepting_invite = bool(reverse_swipe) and req.action in ("like", "spark")
 
-    # Enforce 10 daily likes limit (resets at 5:00 PM local time!) ONLY on outgoing 'like' / 'spark' swipes
+    win_id = current_5pm_window_id(tz_offset_minutes)
+    should_increment_quota = False
+
     if req.action in ("like", "spark") and not is_accepting_invite:
         cycle_start_utc, _, _ = afterphive_cycle_bounds_utc(tz_offset_minutes)
         existing_swipe = await swipes_collection.find_one(
@@ -371,8 +475,9 @@ async def perform_swipe(
             if quota["daily_likes_remaining"] <= 0:
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="You've used all 10 daily likes! 10 fresh likes drop at 5:00 PM.",
+                    detail="All 10 free daily likes used — fresh likes reset at 5:00 PM (or join open Squads anytime!).",
                 )
+            should_increment_quota = True
 
     now_iso = datetime.now(timezone.utc).isoformat()
     swipe_id = f"sw_{my_id}_{target_id}"
@@ -390,11 +495,29 @@ async def perform_swipe(
                 "note": note_clean,
                 "hobby_focus": focus_clean,
                 "is_invite_accept": is_accepting_invite,
+                "window_id": win_id,
                 "created_at": now_iso,
             }
         },
         upsert=True,
     )
+
+    if should_increment_quota:
+        fresh_me = await users_collection.find_one({"id": my_id}) or me
+        stored_win = int(fresh_me.get("likes_window_id") or 0)
+        if stored_win == win_id:
+            await users_collection.update_one(
+                {"id": my_id},
+                {"$inc": {"daily_likes_used": 1}},
+            )
+        else:
+            # Lazy 5:00 PM window rollover: zero cron jobs needed!
+            prior_status = await get_daily_likes_status(my_id, tz_offset_minutes=tz_offset_minutes)
+            new_used = 1 if stored_win > 0 else max(1, int(prior_status["daily_likes_used"]))
+            await users_collection.update_one(
+                {"id": my_id},
+                {"$set": {"daily_likes_used": new_used, "likes_window_id": win_id}},
+            )
 
     quota_after = await get_daily_likes_status(my_id, tz_offset_minutes=tz_offset_minutes)
 
@@ -409,7 +532,6 @@ async def perform_swipe(
     comp = compute_compatibility(me, target_user)
     shared_hobbies: List[str] = comp["shared_hobbies"]
 
-    # Starter demo profiles reciprocate when sharing a hobby or on a Spark invite so solo users can test full 1-on-1 chat!
     demo_reciprocates = bool(
         target_user.get("is_demo") and (len(shared_hobbies) > 0 or req.action == "spark")
     )
@@ -431,7 +553,6 @@ async def perform_swipe(
             **quota_after,
         }
 
-    # Record match idempotently
     pair_key = ":".join(sorted([my_id, target_id]))
     existing_match = await matches_collection.find_one({"pair_key": pair_key})
     conv = await ensure_direct_conversation_for_match(me, target_user, shared_hobbies)
@@ -452,7 +573,6 @@ async def perform_swipe(
     else:
         match_doc = existing_match
 
-    # Drop any Spark opening notes into the 1-on-1 conversation (regular Likes start with 0 messages!)
     existing_msg_count = await messages_collection.count_documents({"conversation_id": conv["id"]})
     if existing_msg_count == 0:
         if reverse_swipe and (reverse_swipe.get("note") or "").strip():
@@ -500,7 +620,7 @@ async def rewind_last_pass(me: Dict[str, Any]) -> Dict[str, Any]:
     await swipes_collection.delete_one({"swiper_id": my_id, "target_id": last_pass["target_id"]})
     restored_user = await users_collection.find_one({"id": last_pass["target_id"]})
     card = None
-    if restored_user:
+    if restored_user and not restored_user.get("moderation_hidden"):
         card = serialize_user(restored_user)
         card.update(compute_compatibility(me, restored_user))
     return {
@@ -520,9 +640,19 @@ async def reset_demo_profiles_for_testing(
     me: Dict[str, Any],
     tz_offset_minutes: int = 0,
 ) -> Dict[str, Any]:
-    """Pre-launch testing perk: Reload fake/demo profiles back into the swipe deck."""
+    """Gated pre-launch testing helper: disabled automatically when SEED_DEMO_PROFILES=false."""
+    if not is_demo_seeding_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Demo reset endpoint is disabled.",
+        )
     await seed_starter_community_if_enabled()
     stats = await reset_demo_swipes_for_user(me)
+    win_id = current_5pm_window_id(tz_offset_minutes)
+    await users_collection.update_one(
+        {"id": str(me["id"])},
+        {"$set": {"daily_likes_used": 0, "likes_window_id": win_id}},
+    )
     quota = await get_daily_likes_status(str(me["id"]), tz_offset_minutes=tz_offset_minutes)
     return {"reset_count": stats["restored_count"], **quota}
 
@@ -550,7 +680,7 @@ async def get_who_liked_you(me: Dict[str, Any]) -> List[Dict[str, Any]]:
         if not sid or sid in already_acted or sid in blocked_ids:
             continue
         u = await users_collection.find_one({"id": sid})
-        if not u:
+        if not u or u.get("moderation_hidden"):
             continue
         card = serialize_user(u)
         card.update(compute_compatibility(me, u))
@@ -578,7 +708,7 @@ async def list_user_matches(me: Dict[str, Any]) -> List[Dict[str, Any]]:
         if not partner_id or partner_id in blocked_ids:
             continue
         partner_doc = await users_collection.find_one({"id": partner_id})
-        if not partner_doc:
+        if not partner_doc or partner_doc.get("moderation_hidden"):
             continue
         partner_card = serialize_user(partner_doc)
         partner_card.update(compute_compatibility(me, partner_doc))

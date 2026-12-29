@@ -1,7 +1,9 @@
 import asyncio
+import html
+import os
 import uuid
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Set
 
 from fastapi import HTTPException, status
 from pydantic import BaseModel, Field
@@ -9,11 +11,19 @@ from pydantic import BaseModel, Field
 from config.db.mongo_db import (
     blocks_collection,
     conversations_collection,
+    group_invites_collection,
+    matches_collection,
     messages_collection,
     users_collection,
+    vouch_events_collection,
 )
-from service.v1.hobbies.catalog import emoji_for_hobby, serialize_user
-from service.v1.location.cities import compute_city_proximity
+from service.v1.hobbies.catalog import (
+    emoji_for_hobby,
+    normalize_hobby_tag,
+    serialize_user,
+)
+from service.v1.location.cities import compute_city_proximity, normalize_city_display
+from service.v1.matching.matching_service import compute_compatibility
 from service.v1.notifications.push_service import (
     notify_user,
     should_notify_direct_member,
@@ -22,13 +32,116 @@ from service.v1.notifications.push_service import (
 from service.v1.realtime.ws_manager import ws_manager
 from service.v1.seed.demo_seed import seed_starter_community_if_enabled
 
+# Per-plan atomic asyncio lock preventing 4-spot doubles courts from double-booking 5/4 under concurrent taps
+_PLAN_RSVP_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+def _get_plan_lock(message_id: str) -> asyncio.Lock:
+    lock = _PLAN_RSVP_LOCKS.get(message_id)
+    if lock is None:
+        if len(_PLAN_RSVP_LOCKS) > 4096:
+            _PLAN_RSVP_LOCKS.clear()
+        lock = asyncio.Lock()
+        _PLAN_RSVP_LOCKS[message_id] = lock
+    return lock
+
+
+def get_public_share_base_url() -> str:
+    return (
+        os.getenv("PUBLIC_SHARE_BASE_URL")
+        or "https://afterphive-backend.onrender.com"
+    ).strip().rstrip("/")
+
+
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    val = str(raw or "").strip()
+    if not val:
+        return None
+    try:
+        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _format_12h_time(local_dt: datetime) -> str:
+    hour12 = local_dt.hour % 12 or 12
+    ampm = "PM" if local_dt.hour >= 12 else "AM"
+    return f"{hour12}:{local_dt.minute:02d} {ampm}"
+
+
+def format_dynamic_schedule(
+    starts_at_raw: Optional[str],
+    fallback_text: str = "",
+    recurrence_rule: str = "",
+    venue_name: str = "",
+    tz_offset_minutes: int = 0,
+    include_venue: bool = True,
+) -> str:
+    """
+    Converts UTC ISO-8601 timestamps + optional recurrence rules into live, non-rotting labels
+    ('Tonight · 6:30 PM', 'Tomorrow · 7:30 PM', 'Every Tue & Thu · 6:30 PM', 'Ended · Dec 27')
+    in the viewer's local timezone. Never gets stuck on literal 'Today · 6:30 PM' days later!
+    """
+    clamped_offset = max(-720, min(840, int(tz_offset_minutes or 0)))
+    offset_delta = timedelta(minutes=clamped_offset)
+    now_utc = datetime.now(timezone.utc)
+    now_local = now_utc + offset_delta
+
+    rec_clean = (recurrence_rule or "").strip()
+    ven_clean = (venue_name or "").strip()
+    dt_utc = _parse_iso_utc(starts_at_raw)
+
+    base_label = ""
+    if dt_utc is not None:
+        target_local = dt_utc + offset_delta
+        time_str = _format_12h_time(target_local)
+        day_delta = (target_local.date() - now_local.date()).days
+
+        if dt_utc < now_utc - timedelta(hours=2):
+            if rec_clean:
+                base_label = f"{rec_clean} · {time_str}" if time_str not in rec_clean else rec_clean
+            else:
+                month_day = target_local.strftime("%b %d").replace(" 0", " ")
+                base_label = f"Ended · {month_day}, {time_str}"
+        elif day_delta == 0:
+            day_prefix = "Tonight" if target_local.hour >= 16 else "Today"
+            base_label = f"{day_prefix} · {time_str}"
+        elif day_delta == 1:
+            base_label = f"Tomorrow · {time_str}"
+        elif 1 < day_delta <= 6:
+            weekday = target_local.strftime("%a")
+            base_label = f"{weekday} · {time_str}"
+        else:
+            month_day = target_local.strftime("%a, %b %d").replace(" 0", " ")
+            base_label = f"{month_day} · {time_str}"
+    elif rec_clean:
+        base_label = rec_clean
+    else:
+        fb = (fallback_text or "").strip()
+        # Prevent stale legacy free-text "Today ..." if no starts_at was provided
+        if fb.lower().startswith("today"):
+            fb = "Evening" + fb[5:]
+        base_label = fb
+
+    if include_venue and ven_clean and ven_clean.lower() not in base_label.lower():
+        if base_label:
+            return f"{base_label} @ {ven_clean}"
+        return f"@ {ven_clean}"
+    return base_label
+
 
 class CreateGroupRequest(BaseModel):
     title: str = Field(..., min_length=2, max_length=80)
     hobby: str = Field(..., min_length=1, max_length=50)
-    city: Optional[str] = Field(default="Nearby", max_length=80)
+    city: Optional[str] = Field(default="Bengaluru", max_length=80)
     description: Optional[str] = Field(default="", max_length=300)
     next_session_text: Optional[str] = Field(default="", max_length=100)
+    starts_at: Optional[str] = Field(default=None, max_length=64)
+    recurrence_rule: Optional[str] = Field(default="", max_length=60)
+    venue_name: Optional[str] = Field(default="", max_length=80)
     is_public: bool = Field(default=True)
     max_members: int = Field(default=20, ge=2, le=200)
     member_ids: List[str] = Field(default_factory=list)
@@ -38,12 +151,22 @@ class AddGroupMembersRequest(BaseModel):
     member_ids: List[str] = Field(..., min_length=1)
 
 
+class GroupInviteRespondRequest(BaseModel):
+    accept: bool = Field(default=True)
+
+
 class PlanPayload(BaseModel):
     hobby: str = Field(..., min_length=1, max_length=50)
     title: str = Field(..., min_length=2, max_length=100)
-    when_text: str = Field(..., min_length=2, max_length=80)
+    when_text: Optional[str] = Field(default="", max_length=80)
+    starts_at: Optional[str] = Field(default=None, max_length=64)
     location_text: str = Field(default="TBD", max_length=120)
+    skill_tag: Optional[str] = Field(default="", max_length=40)
     max_spots: Optional[int] = Field(default=None, ge=2, le=200)
+
+
+class VouchPlanRequest(BaseModel):
+    attended_user_ids: List[str] = Field(..., min_length=1, max_length=50)
 
 
 class SetNotificationModeRequest(BaseModel):
@@ -54,13 +177,54 @@ class SendMessageRequest(BaseModel):
     text: Optional[str] = Field(default="", max_length=2000)
     message_type: str = Field(default="text", pattern="^(text|plan)$")
     plan: Optional[PlanPayload] = None
+    client_message_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class StartDirectChatRequest(BaseModel):
     target_user_id: str
 
 
-async def _hydrate_conversation(conv: Dict[str, Any], viewer: Dict[str, Any]) -> Dict[str, Any]:
+async def _get_blocked_ids(user_id: str) -> Set[str]:
+    out: Set[str] = set()
+    by_me = await blocks_collection.find({"blocker_id": user_id}).to_list(length=500)
+    against_me = await blocks_collection.find({"blocked_id": user_id}).to_list(length=500)
+    for doc in by_me:
+        out.add(str(doc.get("blocked_id")))
+    for doc in against_me:
+        out.add(str(doc.get("blocker_id")))
+    return out
+
+
+def _refresh_plan_dict(plan_raw: Dict[str, Any], tz_offset_minutes: int = 0) -> Dict[str, Any]:
+    plan = dict(plan_raw)
+    short_code = str(plan.get("short_code") or "").strip()
+    if short_code and not plan.get("share_url"):
+        plan["share_url"] = f"{get_public_share_base_url()}/plan/{short_code}"
+    starts_at = str(plan.get("starts_at") or "").strip()
+    if starts_at:
+        plan["when_text"] = format_dynamic_schedule(
+            starts_at,
+            fallback_text=str(plan.get("when_text") or ""),
+            tz_offset_minutes=tz_offset_minutes,
+            include_venue=False,
+        )
+        dt_utc = _parse_iso_utc(starts_at)
+        now_utc = datetime.now(timezone.utc)
+        plan["is_vouch_ready"] = bool(dt_utc and now_utc >= dt_utc + timedelta(minutes=30))
+        plan["is_past"] = bool(dt_utc and now_utc >= dt_utc + timedelta(hours=2))
+    else:
+        plan.setdefault("is_vouch_ready", False)
+        plan.setdefault("is_past", False)
+    plan.setdefault("vouched_user_ids", [])
+    plan.setdefault("vouched_by_user_ids", [])
+    return plan
+
+
+async def _hydrate_conversation(
+    conv: Dict[str, Any],
+    viewer: Dict[str, Any],
+    tz_offset_minutes: int = 0,
+) -> Dict[str, Any]:
     viewer_id = str(viewer["id"])
     member_ids = [str(uid) for uid in (conv.get("member_ids") or [])]
 
@@ -113,11 +277,53 @@ async def _hydrate_conversation(conv: Dict[str, Any], viewer: Dict[str, Any]) ->
         first_msg = await messages_collection.find_one({"conversation_id": str(conv["id"])})
         has_messages = first_msg is not None
 
+    # Dynamic live schedule formatting (never stuck on stale 'Today · 6:30 PM')
+    starts_at_str = str(conv.get("starts_at") or "")
+    recurrence_str = str(conv.get("recurrence_rule") or "")
+    venue_str = str(conv.get("venue_name") or "")
+    schedule_only = format_dynamic_schedule(
+        starts_at_str or None,
+        fallback_text=str(conv.get("next_session_text") or ""),
+        recurrence_rule=recurrence_str,
+        venue_name="",
+        tz_offset_minutes=tz_offset_minutes,
+        include_venue=False,
+    )
+    dynamic_next_session = format_dynamic_schedule(
+        starts_at_str or None,
+        fallback_text=str(conv.get("next_session_text") or ""),
+        recurrence_rule=recurrence_str,
+        venue_name=venue_str,
+        tz_offset_minutes=tz_offset_minutes,
+        include_venue=True,
+    )
+
+    # Server-persisted read cursor & accurate unread count across cold restarts
+    is_member = viewer_id in member_ids
+    last_message_at = str(conv.get("last_message_at") or conv.get("created_at") or "")
+    read_map = conv.get("last_read_at_by_user") or {}
+    last_read_iso = str(read_map.get(viewer_id) or "")
+
+    unread_count = 0
+    if is_member and has_messages:
+        if last_read_iso and last_message_at and last_message_at <= last_read_iso:
+            unread_count = 0
+        else:
+            q_unread: Dict[str, Any] = {
+                "conversation_id": str(conv["id"]),
+                "sender_id": {"$ne": viewer_id},
+                "message_type": {"$ne": "system"},
+            }
+            if last_read_iso:
+                q_unread["created_at"] = {"$gt": last_read_iso}
+            unread_count = min(99, await messages_collection.count_documents(q_unread))
+
     return {
         "id": str(conv["id"]),
         "type": conv_type,
         "is_public": bool(conv.get("is_public", False)),
         "has_messages": has_messages,
+        "unread_count": unread_count,
         "title": title or "Hobby Chat",
         "hobby": group_hobby,
         "shared_hobbies": conv.get("shared_hobbies") or ([group_hobby] if group_hobby else []),
@@ -128,17 +334,21 @@ async def _hydrate_conversation(conv: Dict[str, Any], viewer: Dict[str, Any]) ->
         "distance_label": distance_label,
         "notification_mode": notif_mode,
         "description": conv.get("description") or "",
-        "next_session_text": conv.get("next_session_text") or "",
+        "next_session_text": dynamic_next_session,
+        "schedule_label": schedule_only,
+        "starts_at": starts_at_str,
+        "recurrence_rule": recurrence_str,
+        "venue_name": venue_str,
         "max_members": int(conv.get("max_members") or 20),
         "member_count": len(member_ids),
         "member_ids": member_ids,
-        "is_member": viewer_id in member_ids,
+        "is_member": is_member,
         "matches_my_hobby": matches_my_hobby,
         "creator_id": str(conv.get("creator_id") or ""),
         "partner": partner,
         "members_preview": member_previews[:6],
         "last_message_text": conv.get("last_message_text") or "",
-        "last_message_at": conv.get("last_message_at") or conv.get("created_at") or "",
+        "last_message_at": last_message_at,
         "created_at": conv.get("created_at") or "",
     }
 
@@ -146,10 +356,10 @@ async def _hydrate_conversation(conv: Dict[str, Any], viewer: Dict[str, Any]) ->
 async def list_my_conversations(
     me: Dict[str, Any],
     kind: Optional[str] = None,
+    tz_offset_minutes: int = 0,
 ) -> List[Dict[str, Any]]:
     my_id = str(me["id"])
-    blocked_docs = await blocks_collection.find({"blocker_id": my_id}).to_list(length=500)
-    blocked_ids = {str(b.get("blocked_id")) for b in blocked_docs}
+    blocked_ids = await _get_blocked_ids(my_id)
 
     query: Dict[str, Any] = {"member_ids": my_id}
     if kind in ("direct", "group"):
@@ -163,15 +373,21 @@ async def list_my_conversations(
 
     out: List[Dict[str, Any]] = []
     for c in convs:
+        if c.get("moderation_hidden") or my_id in (c.get("reported_by_user_ids") or []):
+            continue
         if c.get("type") == "direct":
             others = [str(uid) for uid in (c.get("member_ids") or []) if str(uid) != my_id]
             if any(o in blocked_ids for o in others):
                 continue
-        out.append(await _hydrate_conversation(c, me))
+        out.append(await _hydrate_conversation(c, me, tz_offset_minutes=tz_offset_minutes))
     return out
 
 
-async def start_or_get_direct_chat(me: Dict[str, Any], target_user_id: str) -> Dict[str, Any]:
+async def start_or_get_direct_chat(
+    me: Dict[str, Any],
+    target_user_id: str,
+    tz_offset_minutes: int = 0,
+) -> Dict[str, Any]:
     if me.get("is_guest"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -182,8 +398,12 @@ async def start_or_get_direct_chat(me: Dict[str, Any], target_user_id: str) -> D
     if not target_id or target_id == my_id:
         raise HTTPException(status_code=400, detail="Invalid target user.")
 
+    blocked_ids = await _get_blocked_ids(my_id)
+    if target_id in blocked_ids:
+        raise HTTPException(status_code=403, detail="Cannot message a blocked user.")
+
     target = await users_collection.find_one({"id": target_id})
-    if not target:
+    if not target or target.get("moderation_hidden"):
         raise HTTPException(status_code=404, detail="User not found.")
 
     my_lower = {h.lower(): h for h in (me.get("hobbies") or [])}
@@ -192,7 +412,7 @@ async def start_or_get_direct_chat(me: Dict[str, Any], target_user_id: str) -> D
     pair_key = ":".join(sorted([my_id, target_id]))
     existing = await conversations_collection.find_one({"type": "direct", "pair_key": pair_key})
     if existing:
-        return await _hydrate_conversation(existing, me)
+        return await _hydrate_conversation(existing, me, tz_offset_minutes=tz_offset_minutes)
 
     conv_id = f"dm_{uuid.uuid4().hex[:20]}"
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -214,18 +434,23 @@ async def start_or_get_direct_chat(me: Dict[str, Any], target_user_id: str) -> D
         "has_messages": False,
         "last_message_text": "",
         "last_message_at": now_iso,
+        "last_read_at_by_user": {my_id: now_iso},
         "created_at": now_iso,
         "updated_at": now_iso,
     }
     await conversations_collection.insert_one(doc)
-    return await _hydrate_conversation(doc, me)
+    return await _hydrate_conversation(doc, me, tz_offset_minutes=tz_offset_minutes)
 
 
 async def list_public_groups(
     me: Dict[str, Any],
     hobby_filter: Optional[str] = None,
     search_query: Optional[str] = None,
+    tz_offset_minutes: int = 0,
 ) -> List[Dict[str, Any]]:
+    my_id = str(me["id"])
+    blocked_ids = await _get_blocked_ids(my_id)
+
     convs = (
         await conversations_collection.find({"type": "group", "is_public": True})
         .sort("last_message_at", -1)
@@ -244,6 +469,10 @@ async def list_public_groups(
 
     hydrated: List[Dict[str, Any]] = []
     for c in convs:
+        if c.get("moderation_hidden") or my_id in (c.get("reported_by_user_ids") or []):
+            continue
+        if str(c.get("creator_id") or "") in blocked_ids:
+            continue
         if hobby_q and hobby_q != "all":
             if hobby_q not in (c.get("hobby") or "").lower():
                 continue
@@ -253,14 +482,14 @@ async def list_public_groups(
                     str(c.get("title") or ""),
                     str(c.get("hobby") or ""),
                     str(c.get("city") or ""),
+                    str(c.get("venue_name") or ""),
                     str(c.get("description") or ""),
                 ]
             ).lower()
             if q not in haystack:
                 continue
-        hydrated.append(await _hydrate_conversation(c, me))
+        hydrated.append(await _hydrate_conversation(c, me, tz_offset_minutes=tz_offset_minutes))
 
-    # Rank squads by: User's own city -> Nearest cities -> All cities, then shared hobby & recency!
     hydrated.sort(
         key=lambda g: (
             int(g.get("city_tier", 2)) == 0,
@@ -274,7 +503,74 @@ async def list_public_groups(
     return hydrated
 
 
-async def create_group_conversation(me: Dict[str, Any], req: CreateGroupRequest) -> Dict[str, Any]:
+async def _create_opt_in_group_invites(
+    inviter: Dict[str, Any],
+    conv: Dict[str, Any],
+    candidate_user_ids: List[str],
+) -> List[str]:
+    """
+    Anti-Spam Mutual-Match Group Consent Engine:
+    1. Verifies each invitee has an active mutual match with the inviter.
+    2. Creates a pending opt-in Group Invite instead of forcibly injecting strangers into member_ids.
+    """
+    my_id = str(inviter["id"])
+    inviter_name = inviter.get("name") or "A matched buddy"
+    blocked_ids = await _get_blocked_ids(my_id)
+    existing_members = {str(x) for x in (conv.get("member_ids") or [])}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    group_id = str(conv["id"])
+
+    invited: List[str] = []
+    for raw_uid in candidate_user_ids:
+        uid = (raw_uid or "").strip()
+        if not uid or uid == my_id or uid in existing_members or uid in blocked_ids or uid in invited:
+            continue
+
+        pair_key = ":".join(sorted([my_id, uid]))
+        mutual_match = await matches_collection.find_one({"pair_key": pair_key})
+        if not mutual_match:
+            continue
+
+        target_user = await users_collection.find_one({"id": uid})
+        if not target_user or target_user.get("moderation_hidden"):
+            continue
+
+        inv_id = f"ginv_{group_id}_{uid}"
+        await group_invites_collection.update_one(
+            {"group_id": group_id, "invitee_id": uid},
+            {
+                "$set": {
+                    "id": inv_id,
+                    "group_id": group_id,
+                    "group_title": conv.get("title") or "Squad",
+                    "hobby": conv.get("hobby") or "Hangout",
+                    "emoji": conv.get("emoji") or "⚡",
+                    "city": conv.get("city") or "Nearby",
+                    "inviter_id": my_id,
+                    "inviter_name": inviter_name,
+                    "invitee_id": uid,
+                    "status": "pending",
+                    "created_at": now_iso,
+                },
+                "$setOnInsert": {"_id": inv_id},
+            },
+            upsert=True,
+        )
+        invited.append(uid)
+        notify_user(
+            uid,
+            title=f"Squad Invite from {inviter_name}",
+            body=f"Invited you to join '{conv.get('title') or 'Squad'}' ({conv.get('hobby') or 'AfterPhive'}).",
+            data={"type": "group_invite", "group_id": group_id, "invite_id": inv_id},
+        )
+    return invited
+
+
+async def create_group_conversation(
+    me: Dict[str, Any],
+    req: CreateGroupRequest,
+    tz_offset_minutes: int = 0,
+) -> Dict[str, Any]:
     if me.get("is_guest"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -284,19 +580,29 @@ async def create_group_conversation(me: Dict[str, Any], req: CreateGroupRequest)
     now_iso = datetime.now(timezone.utc).isoformat()
     conv_id = f"grp_{uuid.uuid4().hex[:20]}"
 
-    unique_members: List[str] = [my_id]
-    for uid in req.member_ids:
-        u_clean = (uid or "").strip()
-        if u_clean and u_clean not in unique_members:
-            user_exists = await users_collection.find_one({"id": u_clean})
-            if user_exists:
-                unique_members.append(u_clean)
+    hobby_clean = normalize_hobby_tag(req.hobby) or req.hobby.strip()
+    city_clean = normalize_city_display(req.city or me.get("city") or "Bengaluru")
+    venue_clean = (req.venue_name or "").strip()
+    recurrence_clean = (req.recurrence_rule or "").strip()
+    starts_at_clean = ""
+    if req.starts_at:
+        parsed_dt = _parse_iso_utc(req.starts_at)
+        if parsed_dt:
+            starts_at_clean = parsed_dt.isoformat()
 
-    hobby_clean = req.hobby.strip()
     emoji = emoji_for_hobby(hobby_clean)
     welcome = f"{me.get('name', 'Someone')} created '{req.title.strip()}' for {hobby_clean}!"
 
-    conv_doc = {
+    dynamic_sched = format_dynamic_schedule(
+        starts_at_clean or None,
+        fallback_text=(req.next_session_text or "").strip(),
+        recurrence_rule=recurrence_clean,
+        venue_name=venue_clean,
+        tz_offset_minutes=tz_offset_minutes,
+        include_venue=True,
+    )
+
+    conv_doc: Dict[str, Any] = {
         "_id": conv_id,
         "id": conv_id,
         "type": "group",
@@ -304,14 +610,18 @@ async def create_group_conversation(me: Dict[str, Any], req: CreateGroupRequest)
         "title": req.title.strip(),
         "hobby": hobby_clean,
         "emoji": emoji,
-        "city": (req.city or me.get("city") or "Nearby").strip(),
+        "city": city_clean,
         "description": (req.description or "").strip(),
-        "next_session_text": (req.next_session_text or "").strip(),
+        "next_session_text": dynamic_sched,
+        "starts_at": starts_at_clean,
+        "recurrence_rule": recurrence_clean,
+        "venue_name": venue_clean,
         "max_members": req.max_members,
         "creator_id": my_id,
-        "member_ids": unique_members,
+        "member_ids": [my_id],
         "last_message_text": welcome,
         "last_message_at": now_iso,
+        "last_read_at_by_user": {my_id: now_iso},
         "created_at": now_iso,
         "updated_at": now_iso,
     }
@@ -332,10 +642,19 @@ async def create_group_conversation(me: Dict[str, Any], req: CreateGroupRequest)
             "created_at": now_iso,
         }
     )
-    return await _hydrate_conversation(conv_doc, me)
+
+    # Send opt-in invites ONLY to verified mutual matches
+    invited_ids = await _create_opt_in_group_invites(me, conv_doc, req.member_ids)
+    hydrated = await _hydrate_conversation(conv_doc, me, tz_offset_minutes=tz_offset_minutes)
+    hydrated["pending_invited_ids"] = invited_ids
+    return hydrated
 
 
-async def join_group(me: Dict[str, Any], group_id: str) -> Dict[str, Any]:
+async def join_group(
+    me: Dict[str, Any],
+    group_id: str,
+    tz_offset_minutes: int = 0,
+) -> Dict[str, Any]:
     if me.get("is_guest"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -343,12 +662,12 @@ async def join_group(me: Dict[str, Any], group_id: str) -> Dict[str, Any]:
         )
     my_id = str(me["id"])
     conv = await conversations_collection.find_one({"id": group_id, "type": "group"})
-    if not conv:
+    if not conv or conv.get("moderation_hidden"):
         raise HTTPException(status_code=404, detail="Group squad not found.")
 
     member_ids = [str(x) for x in (conv.get("member_ids") or [])]
     if my_id in member_ids:
-        return await _hydrate_conversation(conv, me)
+        return await _hydrate_conversation(conv, me, tz_offset_minutes=tz_offset_minutes)
 
     if not conv.get("is_public"):
         raise HTTPException(status_code=403, detail="This group is private (invite-only).")
@@ -366,9 +685,14 @@ async def join_group(me: Dict[str, Any], group_id: str) -> Dict[str, Any]:
             "$set": {
                 "last_message_text": join_text,
                 "last_message_at": now_iso,
+                f"last_read_at_by_user.{my_id}": now_iso,
                 "updated_at": now_iso,
             },
         },
+    )
+    await group_invites_collection.update_many(
+        {"group_id": group_id, "invitee_id": my_id, "status": "pending"},
+        {"$set": {"status": "accepted", "responded_at": now_iso}},
     )
 
     msg_id = f"msg_{uuid.uuid4().hex[:20]}"
@@ -388,36 +712,134 @@ async def join_group(me: Dict[str, Any], group_id: str) -> Dict[str, Any]:
     await ws_manager.broadcast(group_id, {"event": "message_created", "data": msg_doc})
 
     updated = await conversations_collection.find_one({"id": group_id})
-    return await _hydrate_conversation(updated or conv, me)
+    return await _hydrate_conversation(updated or conv, me, tz_offset_minutes=tz_offset_minutes)
 
 
 async def add_members_to_group(
     me: Dict[str, Any],
     group_id: str,
     req: AddGroupMembersRequest,
+    tz_offset_minutes: int = 0,
 ) -> Dict[str, Any]:
     my_id = str(me["id"])
     conv = await conversations_collection.find_one({"id": group_id, "type": "group"})
-    if not conv:
+    if not conv or conv.get("moderation_hidden"):
         raise HTTPException(status_code=404, detail="Group not found.")
 
     if my_id not in [str(x) for x in (conv.get("member_ids") or [])]:
         raise HTTPException(status_code=403, detail="Only group members can invite buddies.")
 
-    valid_to_add: List[str] = []
-    for uid in req.member_ids:
-        u = await users_collection.find_one({"id": uid.strip()})
-        if u:
-            valid_to_add.append(str(u["id"]))
-
-    if valid_to_add:
-        await conversations_collection.update_one(
-            {"id": group_id},
-            {"$addToSet": {"member_ids": {"$each": valid_to_add}}},
+    invited_ids = await _create_opt_in_group_invites(me, conv, req.member_ids)
+    if not invited_ids:
+        raise HTTPException(
+            status_code=400,
+            detail="You can only invite mutual matches who aren't already in the squad.",
         )
 
     updated = await conversations_collection.find_one({"id": group_id})
-    return await _hydrate_conversation(updated or conv, me)
+    hydrated = await _hydrate_conversation(updated or conv, me, tz_offset_minutes=tz_offset_minutes)
+    hydrated["pending_invited_ids"] = invited_ids
+    hydrated["invited_count"] = len(invited_ids)
+    return hydrated
+
+
+async def list_my_group_invites(me: Dict[str, Any]) -> List[Dict[str, Any]]:
+    my_id = str(me["id"])
+    blocked_ids = await _get_blocked_ids(my_id)
+    invites = (
+        await group_invites_collection.find({"invitee_id": my_id, "status": "pending"})
+        .sort("created_at", -1)
+        .to_list(length=50)
+    )
+    out: List[Dict[str, Any]] = []
+    for inv in invites:
+        if str(inv.get("inviter_id") or "") in blocked_ids:
+            continue
+        grp = await conversations_collection.find_one({"id": inv.get("group_id")})
+        if not grp or grp.get("moderation_hidden"):
+            continue
+        if my_id in [str(x) for x in (grp.get("member_ids") or [])]:
+            continue
+        clean = {k: v for k, v in inv.items() if k != "_id"}
+        clean["member_count"] = len(grp.get("member_ids") or [])
+        clean["max_members"] = int(grp.get("max_members") or 20)
+        out.append(clean)
+    return out
+
+
+async def respond_to_group_invite(
+    me: Dict[str, Any],
+    invite_id: str,
+    req: GroupInviteRespondRequest,
+    tz_offset_minutes: int = 0,
+) -> Dict[str, Any]:
+    my_id = str(me["id"])
+    inv = await group_invites_collection.find_one({"id": invite_id, "invitee_id": my_id})
+    if not inv:
+        raise HTTPException(status_code=404, detail="Group invite not found.")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if not req.accept:
+        await group_invites_collection.update_one(
+            {"id": invite_id},
+            {"$set": {"status": "declined", "responded_at": now_iso}},
+        )
+        return {"accepted": False, "invite_id": invite_id}
+
+    group_id = str(inv["group_id"])
+    conv = await conversations_collection.find_one({"id": group_id, "type": "group"})
+    if not conv or conv.get("moderation_hidden"):
+        raise HTTPException(status_code=404, detail="Group squad no longer exists.")
+
+    member_ids = [str(x) for x in (conv.get("member_ids") or [])]
+    max_m = int(conv.get("max_members") or 50)
+    if my_id not in member_ids and max_m > 0 and len(member_ids) >= max_m:
+        raise HTTPException(status_code=409, detail="This squad is currently full.")
+
+    join_text = f"🙌 {me.get('name') or 'Buddy'} accepted the squad invite!"
+    await conversations_collection.update_one(
+        {"id": group_id},
+        {
+            "$addToSet": {"member_ids": my_id},
+            "$set": {
+                "last_message_text": join_text,
+                "last_message_at": now_iso,
+                f"last_read_at_by_user.{my_id}": now_iso,
+                "updated_at": now_iso,
+            },
+        },
+    )
+    await group_invites_collection.update_one(
+        {"id": invite_id},
+        {"$set": {"status": "accepted", "responded_at": now_iso}},
+    )
+
+    msg_id = f"msg_{uuid.uuid4().hex[:20]}"
+    msg_doc = {
+        "_id": msg_id,
+        "id": msg_id,
+        "conversation_id": group_id,
+        "sender_id": my_id,
+        "sender_name": me.get("name") or "AfterPhiver",
+        "sender_emoji": me.get("avatar_emoji") or "⚡",
+        "message_type": "system",
+        "text": join_text,
+        "plan": None,
+        "created_at": now_iso,
+    }
+    await messages_collection.insert_one(msg_doc)
+    await ws_manager.broadcast(group_id, {"event": "message_created", "data": msg_doc})
+
+    updated = await conversations_collection.find_one({"id": group_id})
+    return {
+        "accepted": True,
+        "invite_id": invite_id,
+        "conversation": await _hydrate_conversation(
+            updated or conv,
+            me,
+            tz_offset_minutes=tz_offset_minutes,
+        ),
+    }
 
 
 async def leave_group(me: Dict[str, Any], group_id: str) -> Dict[str, Any]:
@@ -433,24 +855,42 @@ async def leave_group(me: Dict[str, Any], group_id: str) -> Dict[str, Any]:
     return {"left": True, "group_id": group_id}
 
 
-async def get_conversation_detail(me: Dict[str, Any], conversation_id: str) -> Dict[str, Any]:
+async def mark_conversation_read(me: Dict[str, Any], conversation_id: str) -> Dict[str, Any]:
+    my_id = str(me["id"])
     conv = await conversations_collection.find_one({"id": conversation_id})
     if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    await conversations_collection.update_one(
+        {"id": conversation_id},
+        {"$set": {f"last_read_at_by_user.{my_id}": now_iso}},
+    )
+    return {"read": True, "conversation_id": conversation_id, "read_at": now_iso}
+
+
+async def get_conversation_detail(
+    me: Dict[str, Any],
+    conversation_id: str,
+    tz_offset_minutes: int = 0,
+) -> Dict[str, Any]:
+    conv = await conversations_collection.find_one({"id": conversation_id})
+    if not conv or conv.get("moderation_hidden"):
         raise HTTPException(status_code=404, detail="Conversation not found.")
     my_id = str(me["id"])
     members = [str(x) for x in (conv.get("member_ids") or [])]
     if my_id not in members and not conv.get("is_public"):
         raise HTTPException(status_code=403, detail="Not a member of this conversation.")
-    return await _hydrate_conversation(conv, me)
+    return await _hydrate_conversation(conv, me, tz_offset_minutes=tz_offset_minutes)
 
 
 async def get_messages(
     me: Dict[str, Any],
     conversation_id: str,
     limit: int = 80,
+    tz_offset_minutes: int = 0,
 ) -> List[Dict[str, Any]]:
     conv = await conversations_collection.find_one({"id": conversation_id})
-    if not conv:
+    if not conv or conv.get("moderation_hidden"):
         raise HTTPException(status_code=404, detail="Conversation not found.")
 
     my_id = str(me["id"])
@@ -458,20 +898,41 @@ async def get_messages(
     if my_id not in members and not conv.get("is_public"):
         raise HTTPException(status_code=403, detail="Not a participant in this chat.")
 
+    # Auto-update read cursor when a member opens the chat room
+    if my_id in members:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        await conversations_collection.update_one(
+            {"id": conversation_id},
+            {"$set": {f"last_read_at_by_user.{my_id}": now_iso}},
+        )
+
+    blocked_ids = await _get_blocked_ids(my_id)
     msgs = (
         await messages_collection.find({"conversation_id": conversation_id})
         .sort("created_at", 1)
         .to_list(length=max(1, min(limit, 200)))
     )
+
+    visible: List[Dict[str, Any]] = []
     for m in msgs:
-        m.pop("_id", None)
-    return msgs
+        if m.get("moderation_hidden"):
+            continue
+        if str(m.get("sender_id") or "") in blocked_ids:
+            continue
+        if my_id in (m.get("reported_by_user_ids") or []):
+            continue
+        clean = {k: v for k, v in m.items() if k != "_id"}
+        if clean.get("message_type") == "plan" and isinstance(clean.get("plan"), dict):
+            clean["plan"] = _refresh_plan_dict(clean["plan"], tz_offset_minutes=tz_offset_minutes)
+        visible.append(clean)
+    return visible
 
 
 async def send_message(
     me: Dict[str, Any],
     conversation_id: str,
     req: SendMessageRequest,
+    tz_offset_minutes: int = 0,
 ) -> Dict[str, Any]:
     if me.get("is_guest"):
         raise HTTPException(
@@ -479,14 +940,13 @@ async def send_message(
             detail="Sign in with Google or Email to send messages and meetup plans.",
         )
     conv = await conversations_collection.find_one({"id": conversation_id})
-    if not conv:
+    if not conv or conv.get("moderation_hidden"):
         raise HTTPException(status_code=404, detail="Conversation not found.")
 
     my_id = str(me["id"])
     members = [str(x) for x in (conv.get("member_ids") or [])]
     if my_id not in members:
         if conv.get("type") == "group" and conv.get("is_public"):
-            # Auto-join public squad when posting!
             await conversations_collection.update_one(
                 {"id": conversation_id},
                 {"$addToSet": {"member_ids": my_id}},
@@ -494,6 +954,22 @@ async def send_message(
             members.append(my_id)
         else:
             raise HTTPException(status_code=403, detail="Join this conversation before sending messages.")
+
+    # Offline action queue idempotency: deduplicate retried client_message_id
+    client_msg_id = (req.client_message_id or "").strip()
+    if client_msg_id:
+        existing_msg = await messages_collection.find_one(
+            {
+                "conversation_id": conversation_id,
+                "sender_id": my_id,
+                "client_message_id": client_msg_id,
+            }
+        )
+        if existing_msg:
+            clean_existing = {k: v for k, v in existing_msg.items() if k != "_id"}
+            if clean_existing.get("message_type") == "plan" and isinstance(clean_existing.get("plan"), dict):
+                clean_existing["plan"] = _refresh_plan_dict(clean_existing["plan"], tz_offset_minutes=tz_offset_minutes)
+            return clean_existing
 
     text = (req.text or "").strip()
     plan_dict: Optional[Dict[str, Any]] = None
@@ -506,15 +982,36 @@ async def send_message(
             if conv.get("type") == "direct"
             else (int(req.plan.max_spots) if req.plan.max_spots and req.plan.max_spots >= 2 else None)
         )
+        hobby_norm = normalize_hobby_tag(req.plan.hobby) or req.plan.hobby.strip()
+        starts_at_iso = ""
+        if req.plan.starts_at:
+            parsed_plan_dt = _parse_iso_utc(req.plan.starts_at)
+            if parsed_plan_dt:
+                starts_at_iso = parsed_plan_dt.isoformat()
+
+        when_display = format_dynamic_schedule(
+            starts_at_iso or None,
+            fallback_text=(req.plan.when_text or "Tonight · 6:30 PM").strip(),
+            tz_offset_minutes=tz_offset_minutes,
+            include_venue=False,
+        )
+        short_code = uuid.uuid4().hex[:8]
+        share_url = f"{get_public_share_base_url()}/plan/{short_code}"
         plan_dict = {
-            "hobby": req.plan.hobby.strip(),
-            "emoji": emoji_for_hobby(req.plan.hobby),
+            "short_code": short_code,
+            "share_url": share_url,
+            "hobby": hobby_norm,
+            "emoji": emoji_for_hobby(hobby_norm),
             "title": req.plan.title.strip(),
-            "when_text": req.plan.when_text.strip(),
+            "when_text": when_display,
+            "starts_at": starts_at_iso,
             "location_text": (req.plan.location_text or "TBD").strip(),
+            "skill_tag": (req.plan.skill_tag or "").strip(),
             "max_spots": effective_max_spots,
             "rsvp_user_ids": [my_id],
             "waitlist_user_ids": [],
+            "vouched_user_ids": [],
+            "vouched_by_user_ids": [],
         }
         if not text:
             text = f"📅 Plan: {plan_dict['title']} ({plan_dict['when_text']})"
@@ -536,23 +1033,32 @@ async def send_message(
         "plan": plan_dict,
         "created_at": now_iso,
     }
+    if client_msg_id:
+        msg_doc["client_message_id"] = client_msg_id
+
     await messages_collection.insert_one(msg_doc)
 
     update_fields: Dict[str, Any] = {
         "has_messages": True,
         "last_message_text": text,
         "last_message_at": now_iso,
+        f"last_read_at_by_user.{my_id}": now_iso,
         "updated_at": now_iso,
     }
     if plan_dict and conv.get("type") == "group":
         update_fields["next_session_text"] = f"{plan_dict['when_text']} @ {plan_dict['location_text']}"
+        if plan_dict.get("starts_at"):
+            update_fields["starts_at"] = plan_dict["starts_at"]
+        if plan_dict.get("location_text"):
+            update_fields["venue_name"] = plan_dict["location_text"]
 
     await conversations_collection.update_one({"id": conversation_id}, {"$set": update_fields})
 
     clean_msg = {k: v for k, v in msg_doc.items() if k != "_id"}
+    if clean_msg.get("message_type") == "plan" and isinstance(clean_msg.get("plan"), dict):
+        clean_msg["plan"] = _refresh_plan_dict(clean_msg["plan"], tz_offset_minutes=tz_offset_minutes)
     await ws_manager.broadcast(conversation_id, {"event": "message_created", "data": clean_msg})
 
-    # Smart Push Notification dispatch (Group Squads notify only on Meetup Plans by default!)
     if conv.get("type") == "direct":
         other_id = next((uid for uid in members if uid != my_id), None)
         if other_id and not other_id.startswith("demo_") and should_notify_direct_member(conv, other_id):
@@ -579,7 +1085,6 @@ async def send_message(
                     },
                 )
 
-    # If 1-on-1 chatting with a starter demo buddy, simulate a realistic live reply!
     if conv.get("type") == "direct" and not me.get("is_demo"):
         other_id = next((uid for uid in members if uid != my_id), None)
         if other_id and other_id.startswith("demo_"):
@@ -666,6 +1171,7 @@ async def toggle_plan_rsvp(
     me: Dict[str, Any],
     conversation_id: str,
     message_id: str,
+    tz_offset_minutes: int = 0,
 ) -> Dict[str, Any]:
     if me.get("is_guest"):
         raise HTTPException(
@@ -673,7 +1179,7 @@ async def toggle_plan_rsvp(
             detail="Sign in with Google or Email to RSVP to meetup plans.",
         )
     conv = await conversations_collection.find_one({"id": conversation_id})
-    if not conv:
+    if not conv or conv.get("moderation_hidden"):
         raise HTTPException(status_code=404, detail="Conversation not found.")
 
     my_id = str(me["id"])
@@ -688,38 +1194,40 @@ async def toggle_plan_rsvp(
         else:
             raise HTTPException(status_code=403, detail="Join the chat to RSVP.")
 
-    msg = await messages_collection.find_one({"id": message_id, "conversation_id": conversation_id})
-    if not msg or msg.get("message_type") != "plan" or not isinstance(msg.get("plan"), dict):
-        raise HTTPException(status_code=404, detail="Meetup plan card not found.")
+    # Atomic court-cap critical section prevents 4-spot doubles from double-booking 5/4
+    async with _get_plan_lock(message_id):
+        msg = await messages_collection.find_one({"id": message_id, "conversation_id": conversation_id})
+        if not msg or msg.get("message_type") != "plan" or not isinstance(msg.get("plan"), dict):
+            raise HTTPException(status_code=404, detail="Meetup plan card not found.")
 
-    plan = dict(msg["plan"])
-    rsvps: List[str] = [str(x) for x in (plan.get("rsvp_user_ids") or [])]
-    waitlist: List[str] = [str(x) for x in (plan.get("waitlist_user_ids") or [])]
-    raw_max = plan.get("max_spots")
-    max_spots: Optional[int] = int(raw_max) if isinstance(raw_max, (int, float)) and int(raw_max) >= 2 else None
+        plan = dict(msg["plan"])
+        rsvps: List[str] = [str(x) for x in (plan.get("rsvp_user_ids") or [])]
+        waitlist: List[str] = [str(x) for x in (plan.get("waitlist_user_ids") or [])]
+        raw_max = plan.get("max_spots")
+        max_spots: Optional[int] = int(raw_max) if isinstance(raw_max, (int, float)) and int(raw_max) >= 2 else None
 
-    promoted_user_id: Optional[str] = None
+        promoted_user_id: Optional[str] = None
 
-    if my_id in rsvps:
-        rsvps = [x for x in rsvps if x != my_id]
-        # Auto-Waitlist Promotion: if a confirmed player drops out, #1 on the waitlist gets the spot!
-        if max_spots and len(rsvps) < max_spots and waitlist:
-            promoted_user_id = waitlist.pop(0)
-            rsvps.append(promoted_user_id)
-    elif my_id in waitlist:
-        waitlist = [x for x in waitlist if x != my_id]
-    else:
-        if max_spots and len(rsvps) >= max_spots:
-            waitlist.append(my_id)
+        if my_id in rsvps:
+            rsvps = [x for x in rsvps if x != my_id]
+            if max_spots and len(rsvps) < max_spots and waitlist:
+                promoted_user_id = waitlist.pop(0)
+                rsvps.append(promoted_user_id)
+        elif my_id in waitlist:
+            waitlist = [x for x in waitlist if x != my_id]
         else:
-            rsvps.append(my_id)
+            if max_spots and len(rsvps) >= max_spots:
+                waitlist.append(my_id)
+            else:
+                rsvps.append(my_id)
 
-    plan["rsvp_user_ids"] = rsvps
-    plan["waitlist_user_ids"] = waitlist
-    plan["max_spots"] = max_spots
+        plan["rsvp_user_ids"] = rsvps
+        plan["waitlist_user_ids"] = waitlist
+        plan["max_spots"] = max_spots
 
-    await messages_collection.update_one({"id": message_id}, {"$set": {"plan": plan}})
-    msg["plan"] = plan
+        await messages_collection.update_one({"id": message_id}, {"$set": {"plan": plan}})
+        msg["plan"] = _refresh_plan_dict(plan, tz_offset_minutes=tz_offset_minutes)
+
     clean_msg = {k: v for k, v in msg.items() if k != "_id"}
     await ws_manager.broadcast(conversation_id, {"event": "message_updated", "data": clean_msg})
 
@@ -757,10 +1265,410 @@ async def toggle_plan_rsvp(
     return clean_msg
 
 
+async def vouch_plan_attendance(
+    me: Dict[str, Any],
+    conversation_id: str,
+    message_id: str,
+    req: VouchPlanRequest,
+    tz_offset_minutes: int = 0,
+) -> Dict[str, Any]:
+    """
+    Anti-Flake Post-Game 'GG' Show-Up Vouch:
+    Confirmed participants award +1 Show-Up Streak to players who showed up IRL.
+    Idempotent per (message_id, attendee_id) so one meetup never inflates a user's count twice.
+    """
+    if me.get("is_guest"):
+        raise HTTPException(status_code=403, detail="Sign in to award Show-Up vouches.")
+
+    my_id = str(me["id"])
+    msg = await messages_collection.find_one({"id": message_id, "conversation_id": conversation_id})
+    if not msg or msg.get("message_type") != "plan" or not isinstance(msg.get("plan"), dict):
+        raise HTTPException(status_code=404, detail="Meetup plan not found.")
+
+    plan = dict(msg["plan"])
+    rsvp_set = {str(x) for x in (plan.get("rsvp_user_ids") or [])}
+    if my_id not in rsvp_set:
+        raise HTTPException(status_code=403, detail="Only confirmed meetup participants can vouch attendance.")
+
+    valid_attendees = [
+        uid.strip()
+        for uid in req.attended_user_ids
+        if uid and uid.strip() in rsvp_set
+    ]
+    if not valid_attendees:
+        raise HTTPException(status_code=400, detail="Select at least one confirmed participant.")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    vouched_ids = set(str(x) for x in (plan.get("vouched_user_ids") or []))
+    vouched_by = set(str(x) for x in (plan.get("vouched_by_user_ids") or []))
+    vouched_by.add(my_id)
+
+    awarded_count = 0
+    for attendee_id in set(valid_attendees):
+        vouch_key = f"vouch_{message_id}_{attendee_id}"
+        existing_vouch = await vouch_events_collection.find_one(
+            {"message_id": message_id, "attendee_id": attendee_id}
+        )
+        if not existing_vouch:
+            await vouch_events_collection.insert_one(
+                {
+                    "_id": vouch_key,
+                    "id": vouch_key,
+                    "message_id": message_id,
+                    "conversation_id": conversation_id,
+                    "attendee_id": attendee_id,
+                    "vouched_by": my_id,
+                    "created_at": now_iso,
+                }
+            )
+            await users_collection.update_one(
+                {"id": attendee_id},
+                {"$inc": {"verified_meetups_count": 1, "show_up_count": 1}},
+            )
+            awarded_count += 1
+        vouched_ids.add(attendee_id)
+
+    plan["vouched_user_ids"] = sorted(vouched_ids)
+    plan["vouched_by_user_ids"] = sorted(vouched_by)
+    await messages_collection.update_one({"id": message_id}, {"$set": {"plan": plan}})
+
+    msg["plan"] = _refresh_plan_dict(plan, tz_offset_minutes=tz_offset_minutes)
+    clean_msg = {k: v for k, v in msg.items() if k != "_id"}
+    await ws_manager.broadcast(conversation_id, {"event": "message_updated", "data": clean_msg})
+    return {
+        "vouched": True,
+        "awarded_count": awarded_count,
+        "message": clean_msg,
+    }
+
+
+async def get_tonight_beacons(
+    me: Dict[str, Any],
+    tz_offset_minutes: int = 0,
+) -> Dict[str, Any]:
+    """
+    Powers the 'Happening Tonight (5–10 PM)' horizontal live beacon rail on Discover & Squads
+    plus nearby players with active 'Free Tonight?' flares.
+    """
+    my_id = str(me["id"])
+    my_city = (me.get("city") or "").strip()
+    my_hobbies_lower = {str(h).lower() for h in (me.get("hobbies") or [])}
+    blocked_ids = await _get_blocked_ids(my_id)
+    now_utc = datetime.now(timezone.utc)
+
+    # Ensure demo community is seeded/fresh if enabled
+    public_groups = await conversations_collection.find({"type": "group", "is_public": True}).to_list(length=80)
+    if not public_groups:
+        await seed_starter_community_if_enabled()
+        public_groups = await conversations_collection.find({"type": "group", "is_public": True}).to_list(length=80)
+
+    groups_by_id = {
+        str(g["id"]): g
+        for g in public_groups
+        if not g.get("moderation_hidden")
+        and my_id not in (g.get("reported_by_user_ids") or [])
+        and str(g.get("creator_id") or "") not in blocked_ids
+    }
+
+    plan_msgs = (
+        await messages_collection.find(
+            {
+                "conversation_id": {"$in": list(groups_by_id.keys())},
+                "message_type": "plan",
+            }
+        )
+        .sort("created_at", -1)
+        .to_list(length=120)
+    )
+
+    beacons: List[Dict[str, Any]] = []
+    seen_groups: Set[str] = set()
+    for m in plan_msgs:
+        if m.get("moderation_hidden") or str(m.get("sender_id") or "") in blocked_ids:
+            continue
+        cid = str(m.get("conversation_id") or "")
+        if cid in seen_groups or cid not in groups_by_id:
+            continue
+        grp = groups_by_id[cid]
+        raw_plan = m.get("plan")
+        if not isinstance(raw_plan, dict):
+            continue
+
+        plan = _refresh_plan_dict(raw_plan, tz_offset_minutes=tz_offset_minutes)
+        starts_dt = _parse_iso_utc(plan.get("starts_at"))
+        minutes_until = 90
+        if starts_dt is not None:
+            minutes_until = int(round((starts_dt - now_utc).total_seconds() / 60.0))
+            # Show plans starting within [-45 mins .. +16 hours]
+            if minutes_until < -45 or minutes_until > 960:
+                continue
+
+        rsvp_ids = [str(x) for x in (plan.get("rsvp_user_ids") or [])]
+        raw_max = plan.get("max_spots")
+        max_spots = int(raw_max) if isinstance(raw_max, (int, float)) and int(raw_max) >= 2 else int(grp.get("max_members") or 12)
+        spots_left = max(0, max_spots - len(rsvp_ids))
+        is_rsvped = my_id in rsvp_ids
+        if spots_left <= 0 and not is_rsvped:
+            continue
+
+        city_str = str(grp.get("city") or "Nearby")
+        city_tier, dist_km, dist_label = compute_city_proximity(my_city, city_str)
+        hobby_str = str(plan.get("hobby") or grp.get("hobby") or "Hangout")
+
+        seen_groups.add(cid)
+        beacons.append(
+            {
+                "short_code": str(plan.get("short_code") or ""),
+                "share_url": str(plan.get("share_url") or ""),
+                "conversation_id": cid,
+                "message_id": str(m["id"]),
+                "group_title": str(grp.get("title") or "Squad"),
+                "hobby": hobby_str,
+                "emoji": str(plan.get("emoji") or grp.get("emoji") or emoji_for_hobby(hobby_str)),
+                "title": str(plan.get("title") or grp.get("title") or "Evening Session"),
+                "when_text": str(plan.get("when_text") or "Tonight"),
+                "starts_at": str(plan.get("starts_at") or ""),
+                "minutes_until_start": minutes_until,
+                "venue_name": str(plan.get("location_text") or grp.get("venue_name") or city_str),
+                "skill_tag": str(plan.get("skill_tag") or ""),
+                "city": city_str,
+                "city_tier": city_tier,
+                "distance_km": dist_km,
+                "distance_label": dist_label,
+                "rsvp_count": len(rsvp_ids),
+                "max_spots": max_spots,
+                "spots_left": spots_left,
+                "is_rsvped": is_rsvped,
+                "matches_my_hobby": hobby_str.lower() in my_hobbies_lower,
+                "organizer_name": str(m.get("sender_name") or "Organizer").split(" ")[0],
+            }
+        )
+
+    beacons.sort(
+        key=lambda b: (
+            int(b["city_tier"]) == 0,
+            int(b["city_tier"]) == 1,
+            -int(float(b["distance_km"]) // 50),
+            bool(b["matches_my_hobby"]),
+            -max(0, int(b["minutes_until_start"])),
+        ),
+        reverse=True,
+    )
+
+    # Also collect nearby players with live 'Free Tonight?' flares
+    all_users = await users_collection.find({}).to_list(length=300)
+    free_players: List[Dict[str, Any]] = []
+    for u in all_users:
+        if u.get("moderation_hidden"):
+            continue
+        uid = str(u.get("id") or u.get("_id") or "")
+        if not uid or uid == my_id or uid in blocked_ids:
+            continue
+        until_dt = _parse_iso_utc(u.get("free_tonight_until"))
+        if not until_dt or until_dt <= now_utc:
+            continue
+        card = serialize_user(u, include_private=False)
+        card.update(compute_compatibility(me, u))
+        free_players.append(card)
+
+    free_players.sort(
+        key=lambda c: (
+            int(c.get("city_tier", 2)) == 0,
+            int(c.get("city_tier", 2)) == 1,
+            len(c.get("shared_hobbies") or []) > 0,
+            int(c.get("match_score") or 0),
+        ),
+        reverse=True,
+    )
+
+    return {
+        "beacons": beacons[:12],
+        "free_players": free_players[:12],
+    }
+
+
+async def get_plan_by_short_code(
+    short_code: str,
+    tz_offset_minutes: int = 0,
+) -> Dict[str, Any]:
+    code = (short_code or "").strip()
+    if not code:
+        raise HTTPException(status_code=404, detail="Game Pass not found.")
+
+    msg = await messages_collection.find_one({"plan.short_code": code})
+    if not msg or msg.get("moderation_hidden") or not isinstance(msg.get("plan"), dict):
+        await seed_starter_community_if_enabled()
+        msg = await messages_collection.find_one({"plan.short_code": code})
+    if not msg or msg.get("moderation_hidden") or not isinstance(msg.get("plan"), dict):
+        raise HTTPException(status_code=404, detail="Game Pass not found.")
+
+    conv = await conversations_collection.find_one({"id": msg.get("conversation_id")})
+    if not conv or conv.get("moderation_hidden"):
+        raise HTTPException(status_code=404, detail="Game Pass conversation unavailable.")
+
+    plan = _refresh_plan_dict(msg["plan"], tz_offset_minutes=tz_offset_minutes)
+    rsvp_ids = [str(x) for x in (plan.get("rsvp_user_ids") or [])]
+    raw_max = plan.get("max_spots")
+    max_spots = int(raw_max) if isinstance(raw_max, (int, float)) and int(raw_max) >= 2 else None
+    spots_left = max(0, max_spots - len(rsvp_ids)) if max_spots else None
+
+    return {
+        "short_code": code,
+        "share_url": f"{get_public_share_base_url()}/plan/{code}",
+        "deep_link": f"afterphive://plan/{code}",
+        "conversation_id": str(conv["id"]),
+        "message_id": str(msg["id"]),
+        "is_public": bool(conv.get("is_public", False)),
+        "group_title": str(conv.get("title") or "AfterPhive Meetup"),
+        "city": str(conv.get("city") or "Nearby"),
+        "organizer_name": str(msg.get("sender_name") or "AfterPhive Player").split(" ")[0],
+        "hobby": str(plan.get("hobby") or conv.get("hobby") or "Sport"),
+        "emoji": str(plan.get("emoji") or conv.get("emoji") or "⚡"),
+        "title": str(plan.get("title") or "Evening Session"),
+        "when_text": str(plan.get("when_text") or "Tonight"),
+        "starts_at": str(plan.get("starts_at") or ""),
+        "venue_name": str(plan.get("location_text") or "TBD"),
+        "rsvp_count": len(rsvp_ids),
+        "max_spots": max_spots,
+        "spots_left": spots_left,
+    }
+
+
+async def rsvp_plan_by_short_code(
+    me: Dict[str, Any],
+    short_code: str,
+    tz_offset_minutes: int = 0,
+) -> Dict[str, Any]:
+    info = await get_plan_by_short_code(short_code, tz_offset_minutes=tz_offset_minutes)
+    updated_msg = await toggle_plan_rsvp(
+        me,
+        info["conversation_id"],
+        info["message_id"],
+        tz_offset_minutes=tz_offset_minutes,
+    )
+    conv = await conversations_collection.find_one({"id": info["conversation_id"]})
+    return {
+        "message": updated_msg,
+        "conversation": await _hydrate_conversation(conv, me, tz_offset_minutes=tz_offset_minutes)
+        if conv
+        else None,
+    }
+
+
+def render_game_pass_html(pass_data: Dict[str, Any]) -> str:
+    """
+    Renders a rich OpenGraph + mobile-styled 'Fill the Court' Game Pass card at GET /plan/{short_code}
+    for WhatsApp, Instagram Story, iMessage & Telegram link previews.
+    """
+    emoji = html.escape(str(pass_data.get("emoji") or "🏸"))
+    hobby = html.escape(str(pass_data.get("hobby") or "Sports"))
+    title = html.escape(str(pass_data.get("title") or "After-5 Session"))
+    group_title = html.escape(str(pass_data.get("group_title") or "AfterPhive Squad"))
+    when_text = html.escape(str(pass_data.get("when_text") or "Tonight"))
+    venue = html.escape(str(pass_data.get("venue_name") or "Local Venue"))
+    city = html.escape(str(pass_data.get("city") or ""))
+    organizer = html.escape(str(pass_data.get("organizer_name") or "Buddy"))
+    share_url = html.escape(str(pass_data.get("share_url") or ""))
+    deep_link = html.escape(str(pass_data.get("deep_link") or "afterphive://open"))
+
+    rsvp_count = int(pass_data.get("rsvp_count") or 1)
+    max_spots = pass_data.get("max_spots")
+    spots_left = pass_data.get("spots_left")
+    if max_spots:
+        if spots_left and spots_left > 0:
+            spot_Word = "Spot" if spots_left == 1 else "Spots"
+            spots_badge = f"{rsvp_count}/{max_spots} Filled — {spots_left} {spot_Word} Left!"
+        else:
+            spots_badge = f"{rsvp_count}/{max_spots} Filled — Waitlist Open"
+    else:
+        spots_badge = f"{rsvp_count} Going — Open Drop-In"
+    spots_badge_esc = html.escape(spots_badge)
+
+    og_title = f"{emoji} {title} · {spots_badge_esc}"
+    og_desc = f"{when_text} @ {venue} ({city}) · Hosted by {organizer} on AfterPhive — 100% free after-5 sports & hobbies."
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{og_title}</title>
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="AfterPhive" />
+  <meta property="og:title" content="{og_title}" />
+  <meta property="og:description" content="{html.escape(og_desc)}" />
+  <meta property="og:url" content="{share_url}" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="{og_title}" />
+  <meta name="twitter:description" content="{html.escape(og_desc)}" />
+  <style>
+    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    body {{
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: #0F1115; color: #FAF9F6; min-height: 100vh;
+      display: flex; align-items: center; justify-content: center; padding: 20px;
+    }}
+    .pass {{
+      width: 100%; max-width: 420px; background: #181B22;
+      border: 1px solid rgba(242,84,45,0.35); border-radius: 24px;
+      padding: 28px 24px; box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+    }}
+    .brand {{
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 13px; font-weight: 800; letter-spacing: 0.04em;
+      color: #F2542D; text-transform: uppercase; margin-bottom: 18px;
+    }}
+    .live-pill {{
+      background: rgba(22,163,74,0.16); color: #4ADE80;
+      padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    }}
+    .sport {{ font-size: 40px; margin-bottom: 10px; }}
+    h1 {{ font-size: 24px; line-height: 1.22; margin-bottom: 8px; color: #FFFFFF; }}
+    .sub {{ color: #9CA3AF; font-size: 14px; margin-bottom: 20px; }}
+    .meta {{
+      background: #0F1115; border-radius: 16px; padding: 16px;
+      display: grid; gap: 12px; margin-bottom: 22px; border: 1px solid #262A34;
+    }}
+    .row {{ display: flex; align-items: flex-start; gap: 10px; font-size: 14px; color: #E5E7EB; font-weight: 600; }}
+    .spots {{
+      background: rgba(242,84,45,0.14); border: 1px solid rgba(242,84,45,0.4);
+      color: #FF8A6B; padding: 12px 14px; border-radius: 14px;
+      font-weight: 800; font-size: 14px; text-align: center; margin-bottom: 20px;
+    }}
+    .cta {{
+      display: block; width: 100%; text-align: center; text-decoration: none;
+      background: #F2542D; color: #FFFFFF; font-weight: 800; font-size: 16px;
+      padding: 15px 18px; border-radius: 14px;
+    }}
+    .foot {{ margin-top: 14px; text-align: center; font-size: 12px; color: #6B7280; }}
+  </style>
+</head>
+<body>
+  <main class="pass">
+    <div class="brand">
+      <span>AfterPhive Game Pass</span>
+      <span class="live-pill">{hobby}</span>
+    </div>
+    <div class="sport">{emoji}</div>
+    <h1>{title}</h1>
+    <p class="sub">{group_title} · Hosted by {organizer}</p>
+    <div class="meta">
+      <div class="row"><span>🗓️</span><span>{when_text}</span></div>
+      <div class="row"><span>📍</span><span>{venue} ({city})</span></div>
+    </div>
+    <div class="spots">{spots_badge_esc}</div>
+    <a class="cta" href="{deep_link}">Claim Spot in AfterPhive</a>
+    <p class="foot">Meet people who do what you love after 5 · 100% Free</p>
+  </main>
+</body>
+</html>"""
+
+
 async def set_conversation_notification_mode(
     me: Dict[str, Any],
     conversation_id: str,
     req: SetNotificationModeRequest,
+    tz_offset_minutes: int = 0,
 ) -> Dict[str, Any]:
     conv = await conversations_collection.find_one({"id": conversation_id})
     if not conv:
@@ -783,19 +1691,15 @@ async def set_conversation_notification_mode(
                 "$addToSet": {"all_alerts_user_ids": my_id},
             },
         )
-    else:  # "plans_only"
+    else:
         await conversations_collection.update_one(
             {"id": conversation_id},
-            {
-                "$pull": {"muted_user_ids": my_id},
-            },
+            {"$pull": {"muted_user_ids": my_id}},
         )
         await conversations_collection.update_one(
             {"id": conversation_id},
-            {
-                "$pull": {"all_alerts_user_ids": my_id},
-            },
+            {"$pull": {"all_alerts_user_ids": my_id}},
         )
 
     updated = await conversations_collection.find_one({"id": conversation_id})
-    return await _hydrate_conversation(updated or conv, me)
+    return await _hydrate_conversation(updated or conv, me, tz_offset_minutes=tz_offset_minutes)

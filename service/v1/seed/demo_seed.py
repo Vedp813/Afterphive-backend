@@ -11,7 +11,8 @@ from config.db.mongo_db import (
     users_collection,
 )
 from config.log.logger import logger
-from service.v1.hobbies.catalog import emoji_for_hobby
+from service.v1.hobbies.catalog import clean_hobby_list, emoji_for_hobby
+from service.v1.location.cities import build_city_geo_fields, normalize_city_display
 
 STARTER_PROFILES: List[Dict[str, Any]] = [
     {
@@ -742,16 +743,69 @@ def is_demo_seeding_enabled() -> bool:
     return (os.getenv("SEED_DEMO_PROFILES") or "true").strip().lower() != "false"
 
 
+_FREE_TONIGHT_DEMO_FLARES: Dict[str, str] = {
+    "demo_aarav_badminton": "Down for Badminton doubles or 5K walk tonight in Indiranagar",
+    "demo_zara_pickleball": "Looking for 2 more for Pickleball round-robin tonight @ 7 PM",
+    "demo_rohan_football": "Need 2 players for 5v5 floodlight turf tonight in Bandra",
+    "demo_riya_boardgames": "Free tonight for Codenames / Wingspan + iced coffee",
+    "demo_elena_sf": "Free for an easy sunset waterfront 5K run tonight",
+}
+
+_GROUP_SCHEDULE_OFFSETS_MINUTES: List[int] = [
+    95,    # group_badminton_after5 -> Tonight in ~1.5h
+    75,    # group_evening_walk_club -> Tonight in ~1h 15m
+    155,   # group_turf_football_5v5 -> Tonight in ~2.5h
+    1440,  # group_chess_boardgames -> Tomorrow evening
+    125,   # group_pickleball_socials -> Tonight in ~2h
+    1500,  # group_box_cricket_7v7 -> Tomorrow evening
+    80,    # group_sunset_volleyball -> Tonight in ~1h 20m
+    2880,  # group_easy_5k_run_club -> 2 days out
+    110,   # group_sunset_3v3_hoops -> Tonight in ~1h 50m
+    2940,  # group_acoustic_jam_sketch -> 2 days out
+]
+
+_GROUP_RECURRENCE_RULES: Dict[str, str] = {
+    "group_badminton_after5": "Tue, Thu & Sat",
+    "group_evening_walk_club": "Weekdays",
+    "group_turf_football_5v5": "Wed & Fri",
+    "group_chess_boardgames": "Fridays",
+    "group_pickleball_socials": "Mon, Wed & Fri",
+    "group_box_cricket_7v7": "Thu & Sun",
+    "group_sunset_volleyball": "Tue & Fri",
+    "group_easy_5k_run_club": "Wed & Sat",
+    "group_sunset_3v3_hoops": "Mon & Thu",
+    "group_acoustic_jam_sketch": "Thursdays",
+}
+
+
 async def seed_starter_community_if_enabled() -> None:
     if not is_demo_seeding_enabled():
         return
 
     base_dt = datetime.now(timezone.utc)
     now_iso = base_dt.isoformat()
+    public_share_base = (
+        os.getenv("PUBLIC_SHARE_BASE_URL") or "https://afterphive-backend.onrender.com"
+    ).strip().rstrip("/")
     profiles_by_id = {p["id"]: p for p in STARTER_PROFILES}
 
     seeded_users = 0
-    for profile in STARTER_PROFILES:
+    for p_idx, profile in enumerate(STARTER_PROFILES):
+        norm_city = normalize_city_display(profile["city"])
+        geo_fields = build_city_geo_fields(norm_city)
+        clean_hobbies = clean_hobby_list(profile["hobbies"])
+
+        # Give realistic Show-Up reliability history (with a few newcomers at 0)
+        if p_idx % 9 == 8:
+            verified_meetups = 0
+            show_ups = 0
+        else:
+            verified_meetups = 4 + ((p_idx * 3) % 13)
+            show_ups = verified_meetups if p_idx % 4 != 3 else max(1, verified_meetups - 1)
+
+        flare_note = _FREE_TONIGHT_DEMO_FLARES.get(profile["id"], "")
+        flare_until = (base_dt + timedelta(hours=6)).isoformat() if flare_note else ""
+
         existing = await users_collection.find_one({"id": profile["id"]})
         if not existing:
             doc = {
@@ -760,15 +814,21 @@ async def seed_starter_community_if_enabled() -> None:
                 "email": profile["email"],
                 "password_hash": "",
                 "name": profile["name"],
-                "city": profile["city"],
+                "city": norm_city,
+                **geo_fields,
                 "bio": profile["bio"],
-                "hobbies": profile["hobbies"],
+                "hobbies": clean_hobbies,
+                "photos": [],
                 "skill_level": profile["skill_level"],
                 "availability": profile["availability"],
                 "looking_for": ["1-on-1 Buddy", "Group Squads"],
                 "avatar_emoji": profile["avatar_emoji"],
                 "avatar_color": profile["avatar_color"],
                 "welcome_reply": profile["welcome_reply"],
+                "verified_meetups_count": verified_meetups,
+                "show_up_count": show_ups,
+                "free_tonight_text": flare_note,
+                "free_tonight_until": flare_until,
                 "onboarding_completed": True,
                 "is_guest": False,
                 "is_demo": True,
@@ -777,6 +837,20 @@ async def seed_starter_community_if_enabled() -> None:
             }
             await users_collection.insert_one(doc)
             seeded_users += 1
+        else:
+            # Refresh GeoJSON coordinates, reliability counts & active Tonight flares on existing Atlas docs
+            demo_updates: Dict[str, Any] = {
+                "city": norm_city,
+                **geo_fields,
+                "hobbies": clean_hobbies,
+            }
+            if "verified_meetups_count" not in existing:
+                demo_updates["verified_meetups_count"] = verified_meetups
+                demo_updates["show_up_count"] = show_ups
+            if flare_note:
+                demo_updates["free_tonight_text"] = flare_note
+                demo_updates["free_tonight_until"] = flare_until
+            await users_collection.update_one({"id": profile["id"]}, {"$set": demo_updates})
 
     seeded_groups = 0
     for grp_idx, grp in enumerate(STARTER_GROUPS):
@@ -784,6 +858,22 @@ async def seed_starter_community_if_enabled() -> None:
         seed_msgs = grp.get("seed_messages") or []
         last_text = seed_msgs[-1][1] if seed_msgs else grp["description"]
         grp_time = (base_dt - timedelta(minutes=(len(STARTER_GROUPS) - grp_idx) * 3)).isoformat()
+
+        offset_mins = _GROUP_SCHEDULE_OFFSETS_MINUTES[grp_idx % len(_GROUP_SCHEDULE_OFFSETS_MINUTES)]
+        starts_at_dt = (base_dt + timedelta(minutes=offset_mins)).replace(second=0, microsecond=0)
+        # Snap minutes to clean quarter-hour (00, 15, 30, 45)
+        snapped_minute = (starts_at_dt.minute // 15) * 15
+        starts_at_dt = starts_at_dt.replace(minute=snapped_minute)
+        starts_at_iso = starts_at_dt.isoformat()
+
+        plan_cfg = grp.get("plan") or {}
+        venue_name = str(plan_cfg.get("location_text") or "").strip()
+        if not venue_name and "@" in grp.get("next_session_text", ""):
+            venue_name = grp["next_session_text"].split("@", 1)[1].strip()
+        recurrence_rule = _GROUP_RECURRENCE_RULES.get(grp["id"], "Weekdays")
+        norm_grp_city = normalize_city_display(grp["city"])
+        short_code = f"gp{grp_idx + 1:02d}af5v"
+        share_url = f"{public_share_base}/plan/{short_code}"
 
         if not existing_grp:
             conv_doc = {
@@ -795,9 +885,12 @@ async def seed_starter_community_if_enabled() -> None:
                 "title": grp["title"],
                 "hobby": grp["hobby"],
                 "emoji": grp["emoji"],
-                "city": grp["city"],
+                "city": norm_grp_city,
                 "description": grp["description"],
                 "next_session_text": grp["next_session_text"],
+                "starts_at": starts_at_iso,
+                "recurrence_rule": recurrence_rule,
+                "venue_name": venue_name,
                 "max_members": grp["max_members"],
                 "creator_id": grp["creator_id"],
                 "member_ids": list(grp["member_ids"]),
@@ -808,8 +901,20 @@ async def seed_starter_community_if_enabled() -> None:
             }
             await conversations_collection.insert_one(conv_doc)
             seeded_groups += 1
+        else:
+            # Keep demo squad schedules fresh and structured instead of rotting on literal 'Today · 6:30 PM'
+            await conversations_collection.update_one(
+                {"id": grp["id"]},
+                {
+                    "$set": {
+                        "city": norm_grp_city,
+                        "starts_at": starts_at_iso,
+                        "recurrence_rule": recurrence_rule,
+                        "venue_name": venue_name,
+                    }
+                },
+            )
 
-        # Ensure all rich multi-person seed messages + RSVP plan card exist for every demo squad
         for m_idx, (sender_id, text) in enumerate(seed_msgs):
             msg_id = f"msg_{grp['id']}_seed_{m_idx}"
             if not await messages_collection.find_one({"id": msg_id}):
@@ -836,6 +941,13 @@ async def seed_starter_community_if_enabled() -> None:
             plan_payload = dict(grp["plan"])
             plan_payload.setdefault("emoji", emoji_for_hobby(plan_payload.get("hobby") or grp["hobby"]))
             plan_payload.setdefault("waitlist_user_ids", [])
+            plan_payload["starts_at"] = starts_at_iso
+            plan_payload["short_code"] = short_code
+            plan_payload["share_url"] = share_url
+            plan_payload.setdefault("skill_tag", creator.get("skill_level") or "All Levels")
+            plan_payload.setdefault("vouched_user_ids", [])
+            plan_payload.setdefault("vouched_by_user_ids", [])
+
             existing_plan_msg = await messages_collection.find_one({"id": plan_msg_id})
             if not existing_plan_msg:
                 plan_ts = (base_dt - timedelta(minutes=5)).isoformat()
@@ -853,10 +965,16 @@ async def seed_starter_community_if_enabled() -> None:
                         "created_at": plan_ts,
                     }
                 )
-            elif isinstance(existing_plan_msg.get("plan"), dict) and "max_spots" not in existing_plan_msg["plan"]:
+            elif isinstance(existing_plan_msg.get("plan"), dict):
                 updated_plan = dict(existing_plan_msg["plan"])
-                updated_plan["max_spots"] = plan_payload.get("max_spots")
+                updated_plan["starts_at"] = starts_at_iso
+                updated_plan["short_code"] = short_code
+                updated_plan["share_url"] = share_url
+                if "max_spots" not in updated_plan and plan_payload.get("max_spots"):
+                    updated_plan["max_spots"] = plan_payload["max_spots"]
                 updated_plan.setdefault("waitlist_user_ids", [])
+                updated_plan.setdefault("vouched_user_ids", [])
+                updated_plan.setdefault("vouched_by_user_ids", [])
                 await messages_collection.update_one(
                     {"id": plan_msg_id},
                     {"$set": {"plan": updated_plan}},
@@ -870,11 +988,10 @@ async def seed_starter_community_if_enabled() -> None:
 
 async def ensure_starter_likes_for_user(user: Dict[str, Any]) -> None:
     """
-    Pre-launch demo experience (active while SEED_DEMO_PROFILES != 'false'):
-    1. Ensures the 28 demo profiles & 10 squads are present even if DB started empty.
-    2. Gives each user 4 incoming 'Play Invites' with personalized Spark notes.
-    3. Seeds 1 active 1-on-1 Demo Match (with a Meetup Plan RSVP card, without deducting today's 10 daily likes!)
-       and pre-joins 1 compatible Group Squad once per user so Chats, Squads, Invites & Swipe all shine on Day 1.
+    Consent-safe pre-launch demo experience (active while SEED_DEMO_PROFILES != 'false'):
+    1. Ensures the 32 demo profiles & 10 public squads exist.
+    2. Seeds up to 3 incoming 'Play Invites' requiring the user's explicit opt-in swipe/accept.
+    3. NEVER silently pre-populates un-matched strangers into the user's matches or group invites!
     """
     if not is_demo_seeding_enabled() or user.get("is_demo"):
         return
@@ -906,25 +1023,18 @@ async def ensure_starter_likes_for_user(user: Dict[str, Any]) -> None:
         reverse=True,
     )
 
-    now_dt = datetime.now(timezone.utc)
-    now_iso = now_dt.isoformat()
-
-    # 1. Ensure up to 4 incoming Play Invites if user hasn't received demo invites yet
+    now_iso = datetime.now(timezone.utc).isoformat()
     existing_demo_incoming = await swipes_collection.count_documents(
         {"target_id": uid, "swiper_id": {"$in": [str(d["id"]) for d in demos]}}
     )
-    invite_targets: List[Dict[str, Any]] = []
     if existing_demo_incoming < 3:
-        needed = 4 - existing_demo_incoming
+        needed = 3 - existing_demo_incoming
         candidates = [d for d in ranked if str(d["id"]) not in already_swiped_ids]
-        # Leave the #1 top compatible buddy for the starter 1-on-1 chat if not yet seeded, use #2..#5 for Play Invites
-        invite_pool = candidates[1:] if len(candidates) > 5 else candidates
-        invite_targets = invite_pool[:needed]
+        invite_targets = candidates[2 : 2 + needed] if len(candidates) > 5 else candidates[:needed]
         note_templates = [
             "Hey! Saw we're both into {focus} — down for a session after 6 PM?",
             "Always looking for a solid {focus} buddy after work! Free this week?",
             "Hey there! Would love to team up for {focus} sometime after 5:30 PM.",
-            "Up for {focus} this evening or over the weekend? Zero pressure!",
         ]
         for idx, demo in enumerate(invite_targets):
             demo_id = str(demo["id"])
@@ -947,221 +1057,6 @@ async def ensure_starter_likes_for_user(user: Dict[str, Any]) -> None:
                 },
                 upsert=True,
             )
-
-    # 2. Once per user, seed 1 starter 1-on-1 Demo Match + Meetup Plan card & 1 compatible Group Squad
-    fresh_user = await users_collection.find_one({"id": uid}) or user
-    if fresh_user.get("starter_demo_chat_seeded"):
-        return
-
-    invite_ids = {str(d["id"]) for d in invite_targets}
-    buddy = next(
-        (d for d in ranked if str(d["id"]) not in already_swiped_ids and str(d["id"]) not in invite_ids),
-        None,
-    )
-    if buddy:
-        buddy_id = str(buddy["id"])
-        shared = [h for h in (buddy.get("hobbies") or []) if h.lower() in my_hobbies]
-        focus = shared[0] if shared else (buddy.get("hobbies") or ["Evening Walk"])[0]
-        pair_key = ":".join(sorted([uid, buddy_id]))
-
-        # Use yesterday's timestamp on the seeded swipe so all 10 of today's daily likes stay 10/10!
-        yesterday_iso = (now_dt - timedelta(days=1)).isoformat()
-        await swipes_collection.update_one(
-            {"swiper_id": uid, "target_id": buddy_id},
-            {
-                "$setOnInsert": {
-                    "_id": f"sw_{uid}_{buddy_id}",
-                    "id": f"sw_{uid}_{buddy_id}",
-                    "swiper_id": uid,
-                    "target_id": buddy_id,
-                    "action": "like",
-                    "note": "",
-                    "hobby_focus": focus,
-                    "is_starter_seed": True,
-                    "created_at": yesterday_iso,
-                }
-            },
-            upsert=True,
-        )
-
-        existing_conv = await conversations_collection.find_one({"type": "direct", "pair_key": pair_key})
-        if not existing_conv:
-            conv_id = f"dm_{uuid.uuid4().hex[:20]}"
-            welcome_text = buddy.get("welcome_reply") or f"Hey! Awesome match — up for {focus} after 6 PM?"
-            conv_doc = {
-                "_id": conv_id,
-                "id": conv_id,
-                "type": "direct",
-                "is_public": False,
-                "is_demo": True,
-                "pair_key": pair_key,
-                "title": "",
-                "hobby": focus,
-                "shared_hobbies": shared or [focus],
-                "emoji": emoji_for_hobby(focus),
-                "city": buddy.get("city") or user.get("city") or "Nearby",
-                "description": "",
-                "creator_id": buddy_id,
-                "member_ids": [uid, buddy_id],
-                "has_messages": True,
-                "last_message_text": f"📅 Plan: After-Work {focus} Session",
-                "last_message_at": now_iso,
-                "created_at": yesterday_iso,
-                "updated_at": now_iso,
-            }
-            await conversations_collection.insert_one(conv_doc)
-
-            match_id = f"mt_{uuid.uuid4().hex[:20]}"
-            await matches_collection.update_one(
-                {"pair_key": pair_key},
-                {
-                    "$setOnInsert": {
-                        "_id": match_id,
-                        "id": match_id,
-                        "pair_key": pair_key,
-                        "user_ids": [uid, buddy_id],
-                        "shared_hobbies": shared or [focus],
-                        "match_score": 92,
-                        "conversation_id": conv_id,
-                        "created_at": yesterday_iso,
-                    }
-                },
-                upsert=True,
-            )
-
-            m1_id = f"msg_{conv_id}_welcome"
-            m2_id = f"msg_{conv_id}_plan"
-            await messages_collection.insert_one(
-                {
-                    "_id": m1_id,
-                    "id": m1_id,
-                    "conversation_id": conv_id,
-                    "sender_id": buddy_id,
-                    "sender_name": buddy["name"],
-                    "sender_emoji": buddy.get("avatar_emoji") or "⚡",
-                    "message_type": "text",
-                    "text": welcome_text,
-                    "plan": None,
-                    "created_at": (now_dt - timedelta(minutes=12)).isoformat(),
-                }
-            )
-            await messages_collection.insert_one(
-                {
-                    "_id": m2_id,
-                    "id": m2_id,
-                    "conversation_id": conv_id,
-                    "sender_id": buddy_id,
-                    "sender_name": buddy["name"],
-                    "sender_emoji": buddy.get("avatar_emoji") or "⚡",
-                    "message_type": "plan",
-                    "text": f"📅 Plan: After-Work {focus} Session (Today · 6:30 PM)",
-                    "plan": {
-                        "hobby": focus,
-                        "emoji": emoji_for_hobby(focus),
-                        "title": f"After-Work {focus} Session",
-                        "when_text": "Today · 6:30 PM",
-                        "location_text": f"{(buddy.get('city') or 'Indiranagar').split('·')[-1].strip()} Arena / Park",
-                        "max_spots": 2,
-                        "rsvp_user_ids": [buddy_id],
-                        "waitlist_user_ids": [],
-                    },
-                    "created_at": (now_dt - timedelta(minutes=8)).isoformat(),
-                }
-            )
-
-    # 3. Also seed 3 unmessaged 'New Matches' (0 messages!) so the top New Matches story row can be tested immediately!
-    used_demo_ids = set(already_swiped_ids) | invite_ids | ({str(buddy["id"])} if buddy else set())
-    silent_buddies = [d for d in ranked if str(d["id"]) not in used_demo_ids][:3]
-    yesterday_iso = (now_dt - timedelta(days=1)).isoformat()
-    for s_idx, s_buddy in enumerate(silent_buddies):
-        sb_id = str(s_buddy["id"])
-        sb_shared = [h for h in (s_buddy.get("hobbies") or []) if h.lower() in my_hobbies]
-        sb_focus = sb_shared[0] if sb_shared else (s_buddy.get("hobbies") or ["Evening Walk"])[0]
-        sb_pair_key = ":".join(sorted([uid, sb_id]))
-
-        await swipes_collection.update_one(
-            {"swiper_id": uid, "target_id": sb_id},
-            {
-                "$setOnInsert": {
-                    "_id": f"sw_{uid}_{sb_id}",
-                    "id": f"sw_{uid}_{sb_id}",
-                    "swiper_id": uid,
-                    "target_id": sb_id,
-                    "action": "like",
-                    "note": "",
-                    "hobby_focus": sb_focus,
-                    "is_starter_seed": True,
-                    "created_at": yesterday_iso,
-                }
-            },
-            upsert=True,
-        )
-
-        existing_sb_conv = await conversations_collection.find_one(
-            {"type": "direct", "pair_key": sb_pair_key}
-        )
-        if not existing_sb_conv:
-            sb_conv_id = f"dm_{uuid.uuid4().hex[:20]}"
-            sb_ts = (now_dt - timedelta(minutes=2 + s_idx)).isoformat()
-            await conversations_collection.insert_one(
-                {
-                    "_id": sb_conv_id,
-                    "id": sb_conv_id,
-                    "type": "direct",
-                    "is_public": False,
-                    "is_demo": True,
-                    "has_messages": False,
-                    "pair_key": sb_pair_key,
-                    "title": "",
-                    "hobby": sb_focus,
-                    "shared_hobbies": sb_shared or [sb_focus],
-                    "emoji": emoji_for_hobby(sb_focus),
-                    "city": s_buddy.get("city") or user.get("city") or "Nearby",
-                    "description": "",
-                    "creator_id": sb_id,
-                    "member_ids": [uid, sb_id],
-                    "last_message_text": "",
-                    "last_message_at": sb_ts,
-                    "created_at": sb_ts,
-                    "updated_at": sb_ts,
-                }
-            )
-            sb_match_id = f"mt_{uuid.uuid4().hex[:20]}"
-            await matches_collection.update_one(
-                {"pair_key": sb_pair_key},
-                {
-                    "$setOnInsert": {
-                        "_id": sb_match_id,
-                        "id": sb_match_id,
-                        "pair_key": sb_pair_key,
-                        "user_ids": [uid, sb_id],
-                        "shared_hobbies": sb_shared or [sb_focus],
-                        "match_score": 88 - (s_idx * 2),
-                        "conversation_id": sb_conv_id,
-                        "created_at": sb_ts,
-                    }
-                },
-                upsert=True,
-            )
-
-    # Auto-join 1 compatible public squad if the user isn't in any group yet
-    joined_groups = await conversations_collection.count_documents({"type": "group", "member_ids": uid})
-    if joined_groups == 0:
-        public_groups = await conversations_collection.find({"type": "group", "is_public": True}).to_list(length=20)
-        best_grp = next(
-            (g for g in public_groups if str(g.get("hobby") or "").lower() in my_hobbies),
-            public_groups[0] if public_groups else None,
-        )
-        if best_grp:
-            await conversations_collection.update_one(
-                {"id": best_grp["id"]},
-                {"$addToSet": {"member_ids": uid}},
-            )
-
-    await users_collection.update_one(
-        {"id": uid},
-        {"$set": {"starter_demo_chat_seeded": True}},
-    )
 
 
 async def reset_demo_swipes_for_user(user: Dict[str, Any]) -> Dict[str, int]:

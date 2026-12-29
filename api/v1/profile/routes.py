@@ -1,6 +1,6 @@
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query
 
 from common.util.verify_user import get_current_user
 from service.v1.hobbies.catalog import (
@@ -43,6 +43,19 @@ async def patch_my_profile(
     return await profile_service.update_my_profile(current_user, req)
 
 
+@router.post("/profile/free-tonight", summary="Toggle 'Free Tonight?' live spontaneous flare (auto-expires 11 PM local)")
+async def toggle_free_tonight(
+    req: profile_service.FreeTonightRequest,
+    tz_offset: int = Header(default=0, alias="X-Timezone-Offset-Minutes"),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    return await profile_service.set_free_tonight_flare(
+        current_user,
+        req,
+        tz_offset_minutes=tz_offset,
+    )
+
+
 @router.get("/profile/{user_id}", summary="Get public profile and compatibility score for another user")
 async def get_other_profile(
     user_id: str,
@@ -59,7 +72,7 @@ async def block_user_endpoint(
     return await profile_service.block_user(current_user, req)
 
 
-@router.post("/safety/report", summary="Report a user for community moderation")
+@router.post("/safety/report", summary="Report a user, group squad, or message for UGC moderation")
 async def report_user_endpoint(
     req: profile_service.SafetyActionRequest,
     current_user: Dict[str, Any] = Depends(get_current_user),

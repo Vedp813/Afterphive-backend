@@ -3,6 +3,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, Header, Query
 
 from common.util.verify_user import get_current_user
+from service.v1.chat import chat_service
 from service.v1.matching import matching_service
 
 router = APIRouter(prefix="/discover", tags=["Discovery & Swipes"])
@@ -27,6 +28,17 @@ async def discover_feed(
         tz_offset_minutes=tz_offset,
     )
     return {"items": cards, "count": len(cards), **quota}
+
+
+@router.get("/tonight", summary="Live 'Happening Tonight' spontaneous beacons & 'Free Tonight' local players")
+async def discover_tonight_beacons(
+    tz_offset: int = Header(default=0, alias="X-Timezone-Offset-Minutes"),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    return await chat_service.get_tonight_beacons(
+        current_user,
+        tz_offset_minutes=tz_offset,
+    )
 
 
 @router.post("/swipe", summary="Swipe right (like/spark) or left (pass) on a hobby profile")

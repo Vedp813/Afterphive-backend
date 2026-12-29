@@ -1,21 +1,82 @@
+import asyncio
+import json
+import uuid
 from collections import defaultdict
-from typing import Any, Dict, Set
+from typing import Any, Dict, Optional, Set
 
 from fastapi import WebSocket
 
+from config.log.logger import logger
+from config.redis.redis_client import REDIS_URL, redis_client
+
 
 class ConnectionManager:
-    """In-memory real-time WebSocket hub for 1-on-1/Group Hobby Chats and User Alerts (100% free)."""
+    """
+    Horizontally-scalable Real-Time WebSocket Hub:
+    - Uses Redis Pub/Sub across multi-worker / multi-pod Uvicorn deployments when REDIS_URL is set.
+    - Seamlessly falls back to zero-cost in-memory fan-out on single-instance free tiers.
+    """
 
     def __init__(self) -> None:
-        # conversation_id -> set of active WebSocket connections
+        self._node_id = uuid.uuid4().hex[:12]
         self._rooms: Dict[str, Set[WebSocket]] = defaultdict(set)
-        # user_id -> set of active personal notification WebSocket connections
         self._user_sockets: Dict[str, Set[WebSocket]] = defaultdict(set)
+        self._listener_task: Optional[asyncio.Task] = None
+
+    def ensure_redis_subscriber(self) -> None:
+        if not REDIS_URL or redis_client is None:
+            return
+        if self._listener_task is not None and not self._listener_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            self._listener_task = loop.create_task(self._redis_listen_loop())
+        except RuntimeError:
+            pass
+
+    async def startup(self) -> None:
+        self.ensure_redis_subscriber()
+
+    async def shutdown(self) -> None:
+        if self._listener_task is not None and not self._listener_task.done():
+            self._listener_task.cancel()
+            try:
+                await self._listener_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._listener_task = None
+
+    async def _redis_listen_loop(self) -> None:
+        if redis_client is None:
+            return
+        try:
+            pubsub = redis_client.pubsub()
+            await pubsub.psubscribe("afterphive:ws:*")
+            async for msg in pubsub.listen():
+                if msg.get("type") not in ("pmessage", "message"):
+                    continue
+                raw_data = msg.get("data")
+                if not isinstance(raw_data, str):
+                    continue
+                envelope = json.loads(raw_data)
+                if envelope.get("origin") == self._node_id:
+                    continue
+                kind = envelope.get("kind")
+                target = str(envelope.get("target") or "")
+                payload = envelope.get("payload")
+                if not target or not isinstance(payload, dict):
+                    continue
+                if kind == "room":
+                    await self._deliver_local_room(target, payload)
+                elif kind == "user":
+                    await self._deliver_local_user(target, payload)
+        except Exception as exc:
+            logger.debug(f"Redis WS subscriber loop stopped ({exc}); local fan-out remains active.")
 
     async def connect(self, conversation_id: str, websocket: WebSocket) -> None:
         await websocket.accept()
         self._rooms[conversation_id].add(websocket)
+        self.ensure_redis_subscriber()
 
     def disconnect(self, conversation_id: str, websocket: WebSocket) -> None:
         room = self._rooms.get(conversation_id)
@@ -24,7 +85,7 @@ class ConnectionManager:
             if not room:
                 self._rooms.pop(conversation_id, None)
 
-    async def broadcast(self, conversation_id: str, payload: Dict[str, Any]) -> None:
+    async def _deliver_local_room(self, conversation_id: str, payload: Dict[str, Any]) -> None:
         room = list(self._rooms.get(conversation_id, set()))
         stale = []
         for ws in room:
@@ -35,9 +96,28 @@ class ConnectionManager:
         for ws in stale:
             self.disconnect(conversation_id, ws)
 
+    async def broadcast(self, conversation_id: str, payload: Dict[str, Any]) -> None:
+        await self._deliver_local_room(conversation_id, payload)
+        if redis_client is not None:
+            try:
+                await redis_client.publish(
+                    f"afterphive:ws:room:{conversation_id}",
+                    json.dumps(
+                        {
+                            "origin": self._node_id,
+                            "kind": "room",
+                            "target": conversation_id,
+                            "payload": payload,
+                        }
+                    ),
+                )
+            except Exception:
+                pass
+
     async def connect_user(self, user_id: str, websocket: WebSocket) -> None:
         await websocket.accept()
         self._user_sockets[user_id].add(websocket)
+        self.ensure_redis_subscriber()
 
     def disconnect_user(self, user_id: str, websocket: WebSocket) -> None:
         sockets = self._user_sockets.get(user_id)
@@ -46,7 +126,7 @@ class ConnectionManager:
             if not sockets:
                 self._user_sockets.pop(user_id, None)
 
-    async def send_to_user(self, user_id: str, payload: Dict[str, Any]) -> None:
+    async def _deliver_local_user(self, user_id: str, payload: Dict[str, Any]) -> None:
         sockets = list(self._user_sockets.get(user_id, set()))
         stale = []
         for ws in sockets:
@@ -56,6 +136,24 @@ class ConnectionManager:
                 stale.append(ws)
         for ws in stale:
             self.disconnect_user(user_id, ws)
+
+    async def send_to_user(self, user_id: str, payload: Dict[str, Any]) -> None:
+        await self._deliver_local_user(user_id, payload)
+        if redis_client is not None:
+            try:
+                await redis_client.publish(
+                    f"afterphive:ws:user:{user_id}",
+                    json.dumps(
+                        {
+                            "origin": self._node_id,
+                            "kind": "user",
+                            "target": user_id,
+                            "payload": payload,
+                        }
+                    ),
+                )
+            except Exception:
+                pass
 
 
 ws_manager = ConnectionManager()

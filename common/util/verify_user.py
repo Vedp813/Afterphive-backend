@@ -8,6 +8,8 @@ from common.util.jwt_auth import decode_jwt_token
 from config.db.mongo_db import USING_MONGODB, users_collection
 from service.v1.auth.constants.constants import HEADERS, MOJOAUTH_BASE_URL, MOJOAUTH_KEY
 
+DELETED_USER_IDS: set[str] = set()
+
 
 async def verify_auth_token(
     authorization: str = Header(..., alias="Authorization"),
@@ -77,6 +79,11 @@ async def get_current_user(
 ) -> Dict[str, Any]:
     """Fetch the authenticated user document from MongoDB / in-memory store."""
     user_id = token_payload.get("sub")
+    if user_id and str(user_id) in DELETED_USER_IDS:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account has been deleted.",
+        )
     email = (token_payload.get("email") or token_payload.get("identifier") or "").strip().lower()
 
     user: Optional[Dict[str, Any]] = None

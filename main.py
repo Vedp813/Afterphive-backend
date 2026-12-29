@@ -1,8 +1,12 @@
 import os
+import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+from typing import Deque, Dict
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from api.health_probes.health import health_router
 from api.v1.auth.api_routers import api_router as auth_router
@@ -12,31 +16,48 @@ from api.v1.profile.routes import router as profile_router
 from api.v1.ws.routes import router as ws_router
 from config.log.logger import logger
 from service.v1.auth.util.register_user import initialize_auth_indexes
+from service.v1.chat import chat_service
+from service.v1.realtime.ws_manager import ws_manager
 from service.v1.seed.demo_seed import seed_starter_community_if_enabled
+
+IS_PRODUCTION = (os.getenv("ENVIRONMENT") or "development").strip().lower() == "production"
+RATE_LIMIT_MAX_REQ_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MINUTE") or "240")
+_IP_REQUEST_WINDOWS: Dict[str, Deque[float]] = defaultdict(deque)
 
 
 def _parse_cors_origins() -> list[str]:
-    raw = (os.getenv("CORS_ORIGINS") or "*").strip()
-    if raw == "*":
-        return ["*"]
-    return [item.strip() for item in raw.split(",") if item.strip()]
+    raw = (os.getenv("CORS_ORIGINS") or "").strip()
+    if raw and raw != "*":
+        return [item.strip() for item in raw.split(",") if item.strip()]
+    if IS_PRODUCTION:
+        return [
+            "https://afterphive.app",
+            "https://www.afterphive.app",
+            "https://afterphive-backend.onrender.com",
+        ]
+    return ["*"]
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("AfterPhive startup initiated.")
+    logger.info("AfterPhive v2.0 startup initiated.")
+    await ws_manager.startup()
     await initialize_auth_indexes()
     await seed_starter_community_if_enabled()
-    logger.info("AfterPhive startup tasks completed.")
+    logger.info("AfterPhive v2.0 startup tasks completed.")
     yield
-    logger.info("AfterPhive shutdown initiated.")
+    await ws_manager.shutdown()
+    logger.info("AfterPhive v2.0 shutdown initiated.")
 
 
 app = FastAPI(
     title="AfterPhive API",
     description="100% Free Hobby, Sports & Evening Hangout Matcher — Swipe, 1-on-1 Chat & Group Squads",
-    version="1.0.0",
+    version="2.0.0",
     lifespan=lifespan,
+    docs_url=None if IS_PRODUCTION else "/docs",
+    redoc_url=None if IS_PRODUCTION else "/redoc",
+    openapi_url=None if IS_PRODUCTION else "/openapi.json",
 )
 
 cors_origins = _parse_cors_origins()
@@ -44,19 +65,57 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
     allow_credentials=(cors_origins != ["*"]),
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Timezone-Offset-Minutes"],
 )
+
+
+@app.middleware("http")
+async def security_headers_and_rate_limit_middleware(request: Request, call_next):
+    client_host = (request.client.host if request.client else "unknown") or "unknown"
+    if client_host not in ("testclient", "127.0.0.1", "localhost") and RATE_LIMIT_MAX_REQ_PER_MIN > 0:
+        now = time.monotonic()
+        bucket = _IP_REQUEST_WINDOWS[client_host]
+        while bucket and now - bucket[0] > 60.0:
+            bucket.popleft()
+        if len(bucket) >= RATE_LIMIT_MAX_REQ_PER_MIN:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Rate limit exceeded. Please slow down and try again shortly."},
+                headers={"Retry-After": "15"},
+            )
+        bucket.append(now)
+        if len(_IP_REQUEST_WINDOWS) > 10000:
+            _IP_REQUEST_WINDOWS.clear()
+
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    if IS_PRODUCTION:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
 
 
 @app.get("/", tags=["Root"])
 async def root():
-    return {
+    payload = {
         "app": "AfterPhive API",
+        "version": "2.0.0",
         "status": "running",
-        "docs": "/docs",
         "health": "/health",
     }
+    if not IS_PRODUCTION:
+        payload["docs"] = "/docs"
+    return payload
+
+
+@app.get("/plan/{short_code}", response_class=HTMLResponse, include_in_schema=not IS_PRODUCTION)
+async def shareable_game_pass_page(short_code: str):
+    """Viral 'Fill the Court' Game Pass Card with OpenGraph preview & deep link."""
+    pass_data = await chat_service.get_plan_by_short_code(short_code)
+    return HTMLResponse(content=chat_service.render_game_pass_html(pass_data))
 
 
 app.include_router(health_router)

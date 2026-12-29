@@ -1,12 +1,13 @@
 import math
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 GLOBAL_CITIES: List[Dict[str, Any]] = [
     # India
-    {"city": "Bengaluru", "country": "India", "lat": 12.9716, "lng": 77.5946, "aliases": ["bangalore", "blr"], "areas": ["Indiranagar", "Koramangala", "HSR Layout", "Whitefield", "JP Nagar", "Jayanagar", "Malleswaram"]},
+    {"city": "Bengaluru", "country": "India", "lat": 12.9716, "lng": 77.5946, "aliases": ["bangalore", "blr"], "areas": ["Indiranagar", "Koramangala", "HSR Layout", "Whitefield", "JP Nagar", "Jayanagar", "Malleswaram", "Sadashivanagar", "Cubbon Park"]},
     {"city": "Mumbai", "country": "India", "lat": 19.0760, "lng": 72.8777, "aliases": ["bombay", "navi mumbai", "thane"], "areas": ["Bandra", "Andheri", "Powai", "Juhu", "Lower Parel", "Colaba"]},
     {"city": "Pune", "country": "India", "lat": 18.5204, "lng": 73.8567, "aliases": ["poona"], "areas": ["Koregaon Park", "Baner", "Viman Nagar", "Kothrud", "Hinjewadi"]},
-    {"city": "Delhi NCR", "country": "India", "lat": 28.6139, "lng": 77.2090, "aliases": ["delhi", "new delhi", "gurgaon", "gurugram", "noida"], "areas": ["Hauz Khas", "Saket", "Connaught Place", "Cyberhub", "Sector 62"]},
+    {"city": "Delhi NCR", "country": "India", "lat": 28.6139, "lng": 77.2090, "aliases": ["delhi", "new delhi", "gurgaon", "gurugram", "noida"], "areas": ["Hauz Khas", "Saket", "Connaught Place", "Cyberhub", "Sector 62", "Vasant Kunj"]},
     {"city": "Hyderabad", "country": "India", "lat": 17.3850, "lng": 78.4867, "aliases": ["hyd", "secunderabad"], "areas": ["Jubilee Hills", "Banjara Hills", "Gachibowli", "HITEC City", "Kondapur"]},
     {"city": "Ahmedabad", "country": "India", "lat": 23.0225, "lng": 72.5714, "aliases": ["amdavad", "gandhinagar"], "areas": ["Navrangpura", "Prahlad Nagar", "Bodakdev", "SG Highway", "Satellite"]},
     {"city": "Chennai", "country": "India", "lat": 13.0827, "lng": 80.2707, "aliases": ["madras"], "areas": ["Adyar", "Anna Nagar", "Besant Nagar", "Velachery", "OMR"]},
@@ -56,12 +57,16 @@ GLOBAL_CITIES: List[Dict[str, Any]] = [
 ]
 
 _CITY_LOOKUP: Dict[str, Dict[str, Any]] = {}
+_AREA_CANONICAL_LOOKUP: Dict[str, Tuple[Dict[str, Any], str]] = {}
 for _entry in GLOBAL_CITIES:
     _CITY_LOOKUP[_entry["city"].lower()] = _entry
-    for _alias in _entry.get("aliases", []):
+    for _alias in list(_entry.get("aliases", [])) + ["banglore"]:
+        if _alias == "banglore" and _entry["city"] != "Bengaluru":
+            continue
         _CITY_LOOKUP[_alias.lower()] = _entry
     for _area in _entry.get("areas", []):
         _CITY_LOOKUP[_area.lower()] = _entry
+        _AREA_CANONICAL_LOOKUP[_area.lower()] = (_entry, _area)
 
 
 def extract_base_city(raw_city: str) -> str:
@@ -74,6 +79,18 @@ def extract_base_city(raw_city: str) -> str:
             if first:
                 return first
     return cleaned
+
+
+def extract_neighborhood(raw_city: str) -> str:
+    cleaned = (raw_city or "").strip()
+    if not cleaned:
+        return ""
+    for sep in ("·", ","):
+        if sep in cleaned:
+            second = cleaned.split(sep, 1)[1].strip()
+            if second:
+                return second
+    return ""
 
 
 def resolve_city_entry(raw_city: str) -> Optional[Dict[str, Any]]:
@@ -91,7 +108,6 @@ def resolve_city_entry(raw_city: str) -> Optional[Dict[str, Any]]:
     for sep in ("·", ",", "&", "/", "-"):
         cleaned = cleaned.replace(sep, " ")
     words = [w.strip() for w in cleaned.split() if len(w.strip()) >= 2]
-    # Try 2-word combinations first (e.g. "new york", "san francisco", "delhi ncr", "hsr layout")
     for i in range(len(words) - 1):
         pair = f"{words[i]} {words[i + 1]}"
         if pair in _CITY_LOOKUP:
@@ -100,6 +116,61 @@ def resolve_city_entry(raw_city: str) -> Optional[Dict[str, Any]]:
         if w in _CITY_LOOKUP:
             return _CITY_LOOKUP[w]
     return None
+
+
+def normalize_city_display(raw_city: str) -> str:
+    """
+    Canonicalizes raw city strings ('blr' -> 'Bengaluru', 'banglore · indiranagar' -> 'Bengaluru · Indiranagar')
+    so free-text typos never fragment city pools.
+    """
+    cleaned = re.sub(r"\s+", " ", (raw_city or "").strip())[:64]
+    if not cleaned:
+        return "Bengaluru"
+
+    lower = cleaned.lower()
+    # Direct area input (e.g. "Indiranagar" -> "Bengaluru · Indiranagar")
+    if lower in _AREA_CANONICAL_LOOKUP and "·" not in cleaned and "," not in cleaned:
+        entry, canonical_area = _AREA_CANONICAL_LOOKUP[lower]
+        return f"{entry['city']} · {canonical_area}"
+
+    area_part = extract_neighborhood(cleaned)
+    base_part = extract_base_city(cleaned)
+    entry = _CITY_LOOKUP.get(base_part.lower()) or resolve_city_entry(base_part)
+
+    if entry:
+        canon_city = str(entry["city"])
+        if area_part:
+            canon_area = next(
+                (a for a in entry.get("areas", []) if a.lower() == area_part.lower()),
+                area_part.title() if area_part.islower() else area_part,
+            )
+            if canon_area.lower() != canon_city.lower():
+                return f"{canon_city} · {canon_area}"
+        return canon_city
+
+    if area_part:
+        b_disp = base_part.title() if base_part.islower() else base_part
+        a_disp = area_part.title() if area_part.islower() else area_part
+        return f"{b_disp} · {a_disp}"
+    return cleaned.title() if cleaned.islower() else cleaned
+
+
+def build_city_geo_fields(raw_city: str) -> Dict[str, Any]:
+    """
+    Returns MongoDB 2dsphere GeoJSON point + normalized city_base for O(log N) spatial & compound indexing.
+    """
+    entry = resolve_city_entry(raw_city)
+    if entry:
+        return {
+            "city_base": str(entry["city"]),
+            "location": {
+                "type": "Point",
+                "coordinates": [float(entry["lng"]), float(entry["lat"])],
+            },
+        }
+    return {
+        "city_base": extract_base_city(raw_city) or "Nearby",
+    }
 
 
 def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
