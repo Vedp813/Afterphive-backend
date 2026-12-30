@@ -11,11 +11,19 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-JWT_SECRET = (
+_IS_PROD_ENV = (os.getenv("ENVIRONMENT") or "development").strip().lower() == "production"
+_RAW_JWT_SECRET = (
     os.getenv("JWT_SECRET")
     or os.getenv("SECRET_KEY_TO_REFRESH_RUNTIME_DF")
-    or "afterphive-dev-secret-change-in-production-2026"
-)
+    or ""
+).strip()
+if _IS_PROD_ENV and (
+    not _RAW_JWT_SECRET
+    or _RAW_JWT_SECRET == "afterphive-dev-secret-change-in-production-2026"
+):
+    raise RuntimeError("A strong JWT_SECRET must be configured when ENVIRONMENT=production.")
+
+JWT_SECRET = _RAW_JWT_SECRET or "afterphive-dev-secret-change-in-production-2026"
 ACCESS_TOKEN_EXPIRE_SECONDS = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "10080")) * 60  # 7 days
 REFRESH_TOKEN_EXPIRE_SECONDS = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "30")) * 86400  # 30 days
 PBKDF2_ITERATIONS = 260_000
@@ -64,6 +72,7 @@ def create_jwt_token(
     email: str,
     token_type: str = "access",
     expires_in: Optional[int] = None,
+    token_version: int = 0,
 ) -> str:
     now = int(time.time())
     ttl = expires_in or (
@@ -75,6 +84,7 @@ def create_jwt_token(
         "email": email,
         "identifier": email,
         "type": token_type,
+        "ver": int(token_version),
         "iat": now,
         "exp": now + ttl,
         "iss": "afterphive",

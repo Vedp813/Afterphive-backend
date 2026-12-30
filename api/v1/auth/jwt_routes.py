@@ -1,6 +1,7 @@
+import os
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, status
 
 from common.util.rate_limiter import rate_limiter
 from common.util.verify_user import get_current_user, get_optional_current_user
@@ -8,6 +9,25 @@ from service.v1.auth import jwt_service
 from service.v1.hobbies.catalog import serialize_user
 
 router = APIRouter(tags=["Auth"])
+_IS_PRODUCTION = (os.getenv("ENVIRONMENT") or "development").strip().lower() == "production"
+
+
+def _client_ip(request: Request) -> str:
+    peer = (request.client.host if request.client else "unknown") or "unknown"
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        rightmost = xff.rsplit(",", 1)[-1].strip()
+        if rightmost:
+            return rightmost
+    return peer
+
+
+def _should_rate_limit_ip(request: Request) -> bool:
+    if _IS_PRODUCTION:
+        return True
+    has_xff = bool((request.headers.get("x-forwarded-for") or "").strip())
+    peer = (request.client.host if request.client else "") or ""
+    return has_xff or peer not in ("testclient", "127.0.0.1", "localhost", "::1")
 
 
 @router.post(
@@ -18,8 +38,16 @@ router = APIRouter(tags=["Auth"])
 )
 async def register_email(
     req: jwt_service.RegisterEmailRequest,
+    request: Request,
     current_opt: Optional[Dict[str, Any]] = Depends(get_optional_current_user),
 ):
+    if _should_rate_limit_ip(request):
+        await rate_limiter(
+            uid=_client_ip(request),
+            func_name="register_ip",
+            time_window=60,
+            max_requests=12,
+        )
     await rate_limiter(
         uid=str(req.email).lower(),
         func_name="register_email",
@@ -54,8 +82,15 @@ async def email_login(
 )
 async def firebase_login(
     req: jwt_service.FirebaseLoginRequest,
+    request: Request,
     current_opt: Optional[Dict[str, Any]] = Depends(get_optional_current_user),
 ):
+    await rate_limiter(
+        uid=_client_ip(request),
+        func_name="firebase_login",
+        time_window=60,
+        max_requests=20,
+    )
     return await jwt_service.login_with_firebase_token(req, guest_user=current_opt)
 
 
@@ -65,7 +100,13 @@ async def firebase_login(
     status_code=status.HTTP_201_CREATED,
     summary="1-tap Guest account for instant exploration",
 )
-async def guest_login(req: jwt_service.GuestLoginRequest):
+async def guest_login(req: jwt_service.GuestLoginRequest, request: Request):
+    await rate_limiter(
+        uid=_client_ip(request),
+        func_name="guest_login",
+        time_window=60,
+        max_requests=15,
+    )
     return await jwt_service.login_as_guest(req)
 
 

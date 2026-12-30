@@ -1,7 +1,7 @@
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Optional
 
 from config.db.mongo_db import (
     conversations_collection,
@@ -1059,22 +1059,60 @@ async def ensure_starter_likes_for_user(user: Dict[str, Any]) -> None:
             )
 
 
-async def reset_demo_swipes_for_user(user: Dict[str, Any]) -> Dict[str, int]:
+async def reset_demo_swipes_for_user(
+    user: Dict[str, Any],
+    cycle_start_utc: Optional[datetime] = None,
+) -> Dict[str, int]:
     """
     Testing helper while SEED_DEMO_PROFILES is active:
-    Clears a user's swipes on demo profiles (except active 1-on-1 matches) so all fake cards return to Discover
-    and refreshes today's demo likes count for continued pre-launch testing.
+    Clears a user's un-matched swipes on demo profiles (preserving active 1-on-1 matches)
+    and calculates only the demo likes spent in the active cycle so likes spent on real users
+    can never be refunded/bypassed.
     """
     uid = str(user.get("id") or "")
     if not uid or user.get("is_guest"):
-        return {"restored_count": 0}
+        return {"restored_count": 0, "refunded_demo_likes": 0}
 
     demos = await users_collection.find({"is_demo": True}).to_list(length=100)
-    demo_ids = [str(d["id"]) for d in demos]
-    if not demo_ids:
-        return {"restored_count": 0}
+    demo_id_set = {str(d["id"]) for d in demos}
+    if not demo_id_set:
+        return {"restored_count": 0, "refunded_demo_likes": 0}
+
+    active_matches = await matches_collection.find({"user_ids": uid}).to_list(length=200)
+    matched_partner_ids = {
+        str(pid)
+        for m in active_matches
+        for pid in (m.get("user_ids") or [])
+        if str(pid) != uid
+    }
+    eligible_demo_ids = list(demo_id_set - matched_partner_ids)
+    if not eligible_demo_ids:
+        return {"restored_count": 0, "refunded_demo_likes": 0}
+
+    existing_demo_swipes = await swipes_collection.find(
+        {"swiper_id": uid, "target_id": {"$in": eligible_demo_ids}}
+    ).to_list(length=200)
+
+    refunded_demo_likes = 0
+    for sw in existing_demo_swipes:
+        if sw.get("action") in ("like", "spark") and not sw.get("is_invite_accept") and not sw.get("is_starter_seed"):
+            if cycle_start_utc is not None:
+                raw_ts = str(sw.get("created_at") or "").strip()
+                try:
+                    dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    if dt.astimezone(timezone.utc) >= cycle_start_utc:
+                        refunded_demo_likes += 1
+                except Exception:
+                    pass
+            else:
+                refunded_demo_likes += 1
 
     res = await swipes_collection.delete_many(
-        {"swiper_id": uid, "target_id": {"$in": demo_ids}}
+        {"swiper_id": uid, "target_id": {"$in": eligible_demo_ids}}
     )
-    return {"restored_count": res.deleted_count}
+    return {
+        "restored_count": res.deleted_count,
+        "refunded_demo_likes": refunded_demo_likes,
+    }

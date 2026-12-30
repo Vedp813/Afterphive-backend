@@ -94,15 +94,23 @@ class _InMemoryCursor:
         self._docs = docs
 
     def sort(self, key_or_list: Any, direction: int = 1) -> "_InMemoryCursor":
+        def _sort_key(doc: Dict[str, Any], k: str) -> Any:
+            val = doc.get(k)
+            if val is None:
+                return (0, "", "")
+            if isinstance(val, (int, float, bool)):
+                return (1, "num", float(val))
+            return (1, type(val).__name__, str(val))
+
         if isinstance(key_or_list, list):
             for key, dir_val in reversed(key_or_list):
                 self._docs.sort(
-                    key=lambda d, k=key: d.get(k) if d.get(k) is not None else "",
+                    key=lambda d, k=key: _sort_key(d, k),
                     reverse=(dir_val < 0),
                 )
         else:
             self._docs.sort(
-                key=lambda d: d.get(key_or_list) if d.get(key_or_list) is not None else "",
+                key=lambda d: _sort_key(d, key_or_list),
                 reverse=(direction < 0),
             )
         return self
@@ -127,6 +135,7 @@ class InMemoryAsyncCollection:
 
     def __init__(self) -> None:
         self._docs: List[Dict[str, Any]] = []
+        self._unique_indexes: List[List[str]] = [["_id"]]
 
     @staticmethod
     def _project(doc: Dict[str, Any], projection: Optional[Dict[str, int]]) -> Dict[str, Any]:
@@ -143,8 +152,40 @@ class InMemoryAsyncCollection:
                     result.pop(key, None)
         return result
 
-    async def create_index(self, *args: Any, **kwargs: Any) -> str:
+    async def create_index(self, keys: Any, *args: Any, **kwargs: Any) -> str:
+        if kwargs.get("unique"):
+            if isinstance(keys, str):
+                fields = [keys]
+            elif isinstance(keys, list):
+                fields = [str(k[0]) if isinstance(k, tuple) else str(k) for k in keys]
+            else:
+                fields = []
+            if fields and fields not in self._unique_indexes:
+                self._unique_indexes.append(fields)
         return "in_memory_idx"
+
+    @staticmethod
+    def _extract_dotted(doc: Dict[str, Any], key: str) -> Any:
+        if "." not in key:
+            return doc.get(key)
+        cur: Any = doc
+        for part in key.split("."):
+            if isinstance(cur, dict):
+                cur = cur.get(part)
+            else:
+                return None
+        return cur
+
+    def _check_unique_constraints(self, candidate: Dict[str, Any], ignore_doc: Optional[Dict[str, Any]] = None) -> None:
+        for fields in self._unique_indexes:
+            vals = [self._extract_dotted(candidate, f) for f in fields]
+            if any(v is None for v in vals):
+                continue
+            for existing in self._docs:
+                if existing is ignore_doc:
+                    continue
+                if [self._extract_dotted(existing, f) for f in fields] == vals:
+                    raise ValueError(f"E11000 duplicate key error on {fields}: {vals}")
 
     async def count_documents(self, query: Optional[Dict[str, Any]] = None) -> int:
         return sum(1 for doc in self._docs if _matches_query(doc, query))
@@ -175,6 +216,7 @@ class InMemoryAsyncCollection:
     async def insert_one(self, document: Dict[str, Any], session: Any = None) -> SimpleNamespace:
         stored = copy.deepcopy(document)
         stored.setdefault("_id", uuid.uuid4().hex[:24])
+        self._check_unique_constraints(stored)
         self._docs.append(stored)
         document["_id"] = stored["_id"]
         return SimpleNamespace(inserted_id=stored["_id"])
@@ -186,25 +228,49 @@ class InMemoryAsyncCollection:
             ids.append(res.inserted_id)
         return SimpleNamespace(inserted_ids=ids)
 
+    @staticmethod
+    def _resolve_parent(doc: Dict[str, Any], dotted_key: str, create: bool = True) -> tuple[Optional[Dict[str, Any]], str]:
+        if "." not in dotted_key:
+            return doc, dotted_key
+        parts = dotted_key.split(".")
+        target: Any = doc
+        for p in parts[:-1]:
+            if not isinstance(target, dict):
+                return None, parts[-1]
+            if p not in target or not isinstance(target[p], dict):
+                if not create:
+                    return None, parts[-1]
+                target[p] = {}
+            target = target[p]
+        return target, parts[-1]
+
     def _apply_update(self, doc: Dict[str, Any], update: Dict[str, Any], is_insert: bool = False) -> None:
         if is_insert and "$setOnInsert" in update:
-            doc.update(copy.deepcopy(update["$setOnInsert"]))
+            for k, v in update["$setOnInsert"].items():
+                parent, leaf = self._resolve_parent(doc, k, create=True)
+                if parent is not None:
+                    parent[leaf] = copy.deepcopy(v)
         if "$set" in update:
             for k, v in update["$set"].items():
-                if "." in k:
-                    parts = k.split(".")
-                    target = doc
-                    for p in parts[:-1]:
-                        target = target.setdefault(p, {})
-                    target[parts[-1]] = copy.deepcopy(v)
-                else:
-                    doc[k] = copy.deepcopy(v)
+                parent, leaf = self._resolve_parent(doc, k, create=True)
+                if parent is not None:
+                    parent[leaf] = copy.deepcopy(v)
+        if "$unset" in update:
+            for k in update["$unset"].keys():
+                parent, leaf = self._resolve_parent(doc, k, create=False)
+                if parent is not None:
+                    parent.pop(leaf, None)
         if "$inc" in update:
             for k, delta in update["$inc"].items():
-                doc[k] = doc.get(k, 0) + delta
+                parent, leaf = self._resolve_parent(doc, k, create=True)
+                if parent is not None:
+                    parent[leaf] = parent.get(leaf, 0) + delta
         if "$addToSet" in update:
             for k, val in update["$addToSet"].items():
-                arr = doc.setdefault(k, [])
+                parent, leaf = self._resolve_parent(doc, k, create=True)
+                if parent is None:
+                    continue
+                arr = parent.setdefault(leaf, [])
                 if isinstance(val, dict) and "$each" in val:
                     for item in val["$each"]:
                         if item not in arr:
@@ -213,12 +279,15 @@ class InMemoryAsyncCollection:
                     arr.append(copy.deepcopy(val))
         if "$push" in update:
             for k, val in update["$push"].items():
-                arr = doc.setdefault(k, [])
-                arr.append(copy.deepcopy(val))
+                parent, leaf = self._resolve_parent(doc, k, create=True)
+                if parent is not None:
+                    arr = parent.setdefault(leaf, [])
+                    arr.append(copy.deepcopy(val))
         if "$pull" in update:
             for k, val in update["$pull"].items():
-                if k in doc and isinstance(doc[k], list):
-                    doc[k] = [x for x in doc[k] if x != val]
+                parent, leaf = self._resolve_parent(doc, k, create=False)
+                if parent is not None and leaf in parent and isinstance(parent[leaf], list):
+                    parent[leaf] = [x for x in parent[leaf] if x != val]
 
     async def update_one(
         self,
@@ -237,8 +306,9 @@ class InMemoryAsyncCollection:
                 for k, v in query.items()
                 if not k.startswith("$") and not isinstance(v, dict)
             }
-            new_doc.setdefault("_id", uuid.uuid4().hex[:24])
             self._apply_update(new_doc, update, is_insert=True)
+            new_doc.setdefault("_id", uuid.uuid4().hex[:24])
+            self._check_unique_constraints(new_doc)
             self._docs.append(new_doc)
             return SimpleNamespace(matched_count=0, modified_count=0, upserted_id=new_doc["_id"])
         return SimpleNamespace(matched_count=0, modified_count=0, upserted_id=None)
@@ -260,7 +330,7 @@ class InMemoryAsyncCollection:
         query: Dict[str, Any],
         update: Dict[str, Any],
         upsert: bool = False,
-        return_document: Any = True,
+        return_document: Any = False,
     ) -> Optional[Dict[str, Any]]:
         for doc in self._docs:
             if _matches_query(doc, query):
@@ -273,8 +343,9 @@ class InMemoryAsyncCollection:
                 for k, v in query.items()
                 if not k.startswith("$") and not isinstance(v, dict)
             }
-            new_doc.setdefault("_id", uuid.uuid4().hex[:24])
             self._apply_update(new_doc, update, is_insert=True)
+            new_doc.setdefault("_id", uuid.uuid4().hex[:24])
+            self._check_unique_constraints(new_doc)
             self._docs.append(new_doc)
             return copy.deepcopy(new_doc) if return_document else None
         return None
@@ -333,11 +404,17 @@ USING_MONGODB = bool(
     and _can_connect_local_mongo(MONGODB_URI)
 )
 
+_IS_PROD_ENV = (os.getenv("ENVIRONMENT") or "development").strip().lower() == "production"
+
 if USING_MONGODB:
     from motor.motor_asyncio import AsyncIOMotorClient
 
     async_mongo_client = AsyncIOMotorClient(MONGODB_URI, serverSelectionTimeoutMS=5000)
     afterphive_db = async_mongo_client[MONGODB_DB_NAME]
+elif _IS_PROD_ENV:
+    raise RuntimeError(
+        "MONGODB_URI must be set to a valid MongoDB cluster when ENVIRONMENT=production."
+    )
 else:
     async_mongo_client = None
     afterphive_db = _InMemoryDatabase()
@@ -351,6 +428,7 @@ screener_db = afterphive_db
 
 # Collections
 users_collection = afterphive_db["users"]
+deleted_users_collection = afterphive_db["deleted_users"]
 swipes_collection = afterphive_db["swipes"]
 matches_collection = afterphive_db["matches"]
 conversations_collection = afterphive_db["conversations"]

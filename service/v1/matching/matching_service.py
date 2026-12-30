@@ -1,3 +1,5 @@
+import asyncio
+import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -19,7 +21,12 @@ from service.v1.hobbies.catalog import (
     emoji_for_hobby,
     serialize_user,
 )
-from service.v1.location.cities import compute_city_proximity, extract_neighborhood
+from service.v1.location.cities import (
+    compute_city_proximity,
+    extract_base_city,
+    extract_neighborhood,
+    resolve_city_entry,
+)
 from service.v1.notifications.push_service import notify_user
 from service.v1.realtime.ws_manager import ws_manager
 from service.v1.seed.demo_seed import (
@@ -31,6 +38,18 @@ from service.v1.seed.demo_seed import (
 
 DAILY_LIKES_LIMIT = 10
 AFTERPHIVE_RESET_HOUR_LOCAL = 17  # 5:00 PM local time ("AfterPhive Drop")
+_USER_SWIPE_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+def _get_user_swipe_lock(user_id: str) -> asyncio.Lock:
+    lock = _USER_SWIPE_LOCKS.get(user_id)
+    if lock is None:
+        if len(_USER_SWIPE_LOCKS) > 4096:
+            for k in [k for k, lk in _USER_SWIPE_LOCKS.items() if not lk.locked()][:1024]:
+                _USER_SWIPE_LOCKS.pop(k, None)
+        lock = asyncio.Lock()
+        _USER_SWIPE_LOCKS[user_id] = lock
+    return lock
 
 
 class SwipeRequest(BaseModel):
@@ -96,20 +115,49 @@ async def get_daily_likes_status(
     tz_offset_minutes: int = 0,
 ) -> Dict[str, Any]:
     """
-    O(1) Zero-Cron Lazy 5:00 PM Quota Engine:
-    Reads (daily_likes_used, likes_window_id) from user doc. If current_window_id > stored_window_id,
-    returns 0 used with zero DB writes! Falls back gracefully for legacy pre-v2.0 user docs.
+    O(1) Zero-Cron Lazy 5:00 PM Quota Engine (Timezone-Spoof Resistant):
+    Reads (daily_likes_used, likes_window_id, likes_reset_at_utc) from user doc.
+    Once a 24h cycle begins, likes_reset_at_utc pins the active cycle in real UTC wall-clock time
+    so spoofing X-Timezone-Offset-Minutes (-720 <-> +840) can never reset or ping-pong quota early.
     """
+    utc_now = datetime.now(timezone.utc)
+    user_doc = await users_collection.find_one({"id": user_id})
+    stored_win = int((user_doc or {}).get("likes_window_id") or 0)
+    stored_reset_utc = _parse_iso_utc((user_doc or {}).get("likes_reset_at_utc"))
+
+    if stored_reset_utc is not None and utc_now < stored_reset_utc:
+        used_in_cycle = max(0, int((user_doc or {}).get("daily_likes_used") or 0))
+        seconds_until_reset = max(0, int((stored_reset_utc - utc_now).total_seconds()))
+        pinned_tz = int((user_doc or {}).get("likes_tz_offset", tz_offset_minutes) or 0)
+        win_id = stored_win if stored_win > 0 else current_5pm_window_id(pinned_tz)
+        return {
+            "daily_likes_limit": DAILY_LIKES_LIMIT,
+            "daily_likes_used": used_in_cycle,
+            "daily_likes_remaining": max(0, DAILY_LIKES_LIMIT - used_in_cycle),
+            "likes_window_id": win_id,
+            "next_reset_at": stored_reset_utc.isoformat(),
+            "seconds_until_reset": seconds_until_reset,
+        }
+
     cycle_start_utc, next_reset_utc, seconds_until_reset = afterphive_cycle_bounds_utc(
         tz_offset_minutes
     )
+    if stored_reset_utc is not None and utc_now >= stored_reset_utc:
+        # Prevent <=60s timezone alignment rollover loops: enforce >= 23h between consecutive resets!
+        min_next_reset = max(
+            stored_reset_utc + timedelta(hours=23),
+            utc_now + timedelta(hours=12),
+        )
+        while next_reset_utc < min_next_reset:
+            next_reset_utc += timedelta(days=1)
+        cycle_start_utc = stored_reset_utc
+        seconds_until_reset = max(0, int((next_reset_utc - utc_now).total_seconds()))
     win_id = current_5pm_window_id(tz_offset_minutes)
 
-    user_doc = await users_collection.find_one({"id": user_id})
-    stored_win = int((user_doc or {}).get("likes_window_id") or 0)
-
     if stored_win > 0:
-        if win_id > stored_win:
+        if stored_reset_utc is not None and utc_now >= stored_reset_utc:
+            used_in_cycle = 0
+        elif stored_reset_utc is None and win_id > stored_win:
             used_in_cycle = 0
         else:
             used_in_cycle = max(0, int((user_doc or {}).get("daily_likes_used") or 0))
@@ -292,13 +340,39 @@ async def get_discovery_feed(
     ).to_list(length=500)
     incoming_map = {str(s.get("swiper_id")): s for s in incoming_swipes}
 
-    all_candidates = await users_collection.find({}).to_list(length=400)
+    my_city_entry = resolve_city_entry(me.get("city") or "")
+    my_city_base = (
+        str(my_city_entry["city"])
+        if my_city_entry
+        else (me.get("city_base") or extract_base_city(me.get("city") or ""))
+    )
+    base_query: Dict[str, Any] = {
+        "is_guest": {"$ne": True},
+        "moderation_hidden": {"$ne": True},
+    }
+    if my_city_base:
+        local_candidates = await users_collection.find(
+            {**base_query, "city_base": my_city_base}
+        ).to_list(length=350)
+        other_candidates = await users_collection.find(
+            {**base_query, "city_base": {"$ne": my_city_base}}
+        ).to_list(length=350)
+        seen_cids: Set[str] = set()
+        all_candidates: List[Dict[str, Any]] = []
+        for cand_doc in (*local_candidates, *other_candidates):
+            doc_id = str(cand_doc.get("id") or cand_doc.get("_id") or "")
+            if doc_id and doc_id not in seen_cids:
+                seen_cids.add(doc_id)
+                all_candidates.append(cand_doc)
+    else:
+        all_candidates = await users_collection.find(base_query).to_list(length=500)
+
     hobby_q = (hobby_filter or "").strip().lower()
     city_q = (city_filter or "").strip().lower()
 
     results: List[Dict[str, Any]] = []
     for cand in all_candidates:
-        if cand.get("moderation_hidden"):
+        if cand.get("moderation_hidden") or cand.get("is_guest"):
             continue
         cid = str(cand.get("id") or cand.get("_id") or "")
         if not cid or cid == my_id or cid in swiped_ids or cid in blocked_ids:
@@ -442,84 +516,120 @@ async def perform_swipe(
             detail="Sign in with Google or Email to match and chat while keeping your hobbies!",
         )
 
+    blocked_ids = await _get_blocked_ids(my_id)
+    if target_id in blocked_ids:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Profile unavailable.",
+        )
+
     target_user = await users_collection.find_one({"id": target_id})
-    if not target_user or target_user.get("moderation_hidden"):
+    if not target_user or target_user.get("moderation_hidden") or target_user.get("is_guest"):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Profile not found.",
         )
 
-    reverse_swipe = await swipes_collection.find_one(
-        {"swiper_id": target_id, "target_id": my_id, "action": {"$in": ["like", "spark"]}}
-    )
-    is_accepting_invite = bool(reverse_swipe) and req.action in ("like", "spark")
+    clamped_tz = max(-720, min(840, int(tz_offset_minutes or 0)))
 
-    win_id = current_5pm_window_id(tz_offset_minutes)
-    should_increment_quota = False
-
-    if req.action in ("like", "spark") and not is_accepting_invite:
-        cycle_start_utc, _, _ = afterphive_cycle_bounds_utc(tz_offset_minutes)
-        existing_swipe = await swipes_collection.find_one(
-            {"swiper_id": my_id, "target_id": target_id}
+    async with _get_user_swipe_lock(my_id):
+        reverse_swipe = await swipes_collection.find_one(
+            {"swiper_id": target_id, "target_id": my_id, "action": {"$in": ["like", "spark"]}}
         )
-        existing_dt = _parse_iso_utc(existing_swipe.get("created_at")) if existing_swipe else None
-        already_counted_in_cycle = bool(
-            existing_swipe
-            and existing_swipe.get("action") in ("like", "spark")
-            and not existing_swipe.get("is_invite_accept")
-            and existing_dt
-            and existing_dt >= cycle_start_utc
-        )
-        if not already_counted_in_cycle:
-            quota = await get_daily_likes_status(my_id, tz_offset_minutes=tz_offset_minutes)
-            if quota["daily_likes_remaining"] <= 0:
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="All 10 free daily likes used — fresh likes reset at 5:00 PM (or join open Squads anytime!).",
-                )
-            should_increment_quota = True
+        is_accepting_invite = bool(reverse_swipe) and req.action in ("like", "spark")
 
-    now_iso = datetime.now(timezone.utc).isoformat()
-    swipe_id = f"sw_{my_id}_{target_id}"
-    note_clean = (req.note or "").strip()
-    focus_clean = (req.hobby_focus or "").strip()
-
-    await swipes_collection.update_one(
-        {"swiper_id": my_id, "target_id": target_id},
-        {
-            "$set": {
-                "id": swipe_id,
-                "swiper_id": my_id,
-                "target_id": target_id,
-                "action": req.action,
-                "note": note_clean,
-                "hobby_focus": focus_clean,
-                "is_invite_accept": is_accepting_invite,
-                "window_id": win_id,
-                "created_at": now_iso,
-            }
-        },
-        upsert=True,
-    )
-
-    if should_increment_quota:
+        utc_now = datetime.now(timezone.utc)
         fresh_me = await users_collection.find_one({"id": my_id}) or me
+        stored_reset_utc = _parse_iso_utc(fresh_me.get("likes_reset_at_utc"))
         stored_win = int(fresh_me.get("likes_window_id") or 0)
-        if stored_win == win_id:
-            await users_collection.update_one(
-                {"id": my_id},
-                {"$inc": {"daily_likes_used": 1}},
-            )
-        else:
-            # Lazy 5:00 PM window rollover: zero cron jobs needed!
-            prior_status = await get_daily_likes_status(my_id, tz_offset_minutes=tz_offset_minutes)
-            new_used = 1 if stored_win > 0 else max(1, int(prior_status["daily_likes_used"]))
-            await users_collection.update_one(
-                {"id": my_id},
-                {"$set": {"daily_likes_used": new_used, "likes_window_id": win_id}},
-            )
 
-    quota_after = await get_daily_likes_status(my_id, tz_offset_minutes=tz_offset_minutes)
+        if stored_reset_utc is not None and utc_now < stored_reset_utc:
+            active_cycle_start_utc = stored_reset_utc - timedelta(days=1)
+            active_next_reset_utc = stored_reset_utc
+            active_tz = int(fresh_me.get("likes_tz_offset", clamped_tz) or 0)
+            win_id = stored_win if stored_win > 0 else current_5pm_window_id(active_tz)
+            in_pinned_cycle = True
+        else:
+            active_cycle_start_utc, active_next_reset_utc, _ = afterphive_cycle_bounds_utc(clamped_tz)
+            if stored_reset_utc is not None:
+                min_next_reset = max(
+                    stored_reset_utc + timedelta(hours=23),
+                    utc_now + timedelta(hours=12),
+                )
+                while active_next_reset_utc < min_next_reset:
+                    active_next_reset_utc += timedelta(days=1)
+                active_cycle_start_utc = stored_reset_utc
+            win_id = max(stored_win + (1 if stored_reset_utc is not None else 0), current_5pm_window_id(clamped_tz))
+            in_pinned_cycle = False
+
+        should_increment_quota = False
+        if req.action in ("like", "spark") and not is_accepting_invite:
+            existing_swipe = await swipes_collection.find_one(
+                {"swiper_id": my_id, "target_id": target_id}
+            )
+            existing_dt = _parse_iso_utc(existing_swipe.get("created_at")) if existing_swipe else None
+            already_counted_in_cycle = bool(
+                existing_swipe
+                and existing_swipe.get("action") in ("like", "spark")
+                and not existing_swipe.get("is_invite_accept")
+                and existing_dt
+                and existing_dt >= active_cycle_start_utc
+            )
+            if not already_counted_in_cycle:
+                quota = await get_daily_likes_status(my_id, tz_offset_minutes=clamped_tz)
+                if quota["daily_likes_remaining"] <= 0:
+                    raise HTTPException(
+                        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                        detail="All 10 free daily likes used — fresh likes reset at 5:00 PM (or join open Squads anytime!).",
+                    )
+                should_increment_quota = True
+
+        now_iso = utc_now.isoformat()
+        swipe_id = f"sw_{my_id}_{target_id}"
+        note_clean = (req.note or "").strip()
+        focus_clean = (req.hobby_focus or "").strip()
+
+        await swipes_collection.update_one(
+            {"swiper_id": my_id, "target_id": target_id},
+            {
+                "$set": {
+                    "id": swipe_id,
+                    "swiper_id": my_id,
+                    "target_id": target_id,
+                    "action": req.action,
+                    "note": note_clean,
+                    "hobby_focus": focus_clean,
+                    "is_invite_accept": is_accepting_invite,
+                    "window_id": win_id,
+                    "created_at": now_iso,
+                },
+                "$setOnInsert": {"_id": swipe_id},
+            },
+            upsert=True,
+        )
+
+        if should_increment_quota:
+            if in_pinned_cycle:
+                await users_collection.update_one(
+                    {"id": my_id},
+                    {"$inc": {"daily_likes_used": 1}},
+                )
+            else:
+                prior_status = await get_daily_likes_status(my_id, tz_offset_minutes=clamped_tz)
+                new_used = 1 if stored_win > 0 else max(1, int(prior_status["daily_likes_used"]))
+                await users_collection.update_one(
+                    {"id": my_id},
+                    {
+                        "$set": {
+                            "daily_likes_used": new_used,
+                            "likes_window_id": win_id,
+                            "likes_reset_at_utc": active_next_reset_utc.isoformat(),
+                            "likes_tz_offset": clamped_tz,
+                        }
+                    },
+                )
+
+        quota_after = await get_daily_likes_status(my_id, tz_offset_minutes=clamped_tz)
 
     if req.action == "pass":
         return {
@@ -617,12 +727,24 @@ async def rewind_last_pass(me: Dict[str, Any]) -> Dict[str, Any]:
         return {"rewound": False, "message": "No skipped profiles to rewind."}
 
     last_pass = passes[0]
-    await swipes_collection.delete_one({"swiper_id": my_id, "target_id": last_pass["target_id"]})
-    restored_user = await users_collection.find_one({"id": last_pass["target_id"]})
+    restored_id = str(last_pass["target_id"])
+    await swipes_collection.delete_one({"swiper_id": my_id, "target_id": restored_id})
+    restored_user = await users_collection.find_one({"id": restored_id})
+    blocked_ids = await _get_blocked_ids(my_id)
     card = None
-    if restored_user and not restored_user.get("moderation_hidden"):
+    if (
+        restored_user
+        and not restored_user.get("moderation_hidden")
+        and not restored_user.get("is_guest")
+        and restored_id not in blocked_ids
+    ):
         card = serialize_user(restored_user)
         card.update(compute_compatibility(me, restored_user))
+        incoming = await swipes_collection.find_one(
+            {"swiper_id": restored_id, "target_id": my_id, "action": {"$in": ["like", "spark"]}}
+        )
+        card["liked_you"] = bool(incoming)
+        card["incoming_spark_note"] = (incoming.get("note") or "") if incoming else ""
     return {
         "rewound": True,
         "restored_profile": card,
@@ -640,20 +762,32 @@ async def reset_demo_profiles_for_testing(
     me: Dict[str, Any],
     tz_offset_minutes: int = 0,
 ) -> Dict[str, Any]:
-    """Gated pre-launch testing helper: disabled automatically when SEED_DEMO_PROFILES=false."""
-    if not is_demo_seeding_enabled():
+    """Gated pre-launch testing helper: disabled automatically in production or when SEED_DEMO_PROFILES=false."""
+    is_prod = (os.getenv("ENVIRONMENT") or "development").strip().lower() == "production"
+    if is_prod or not is_demo_seeding_enabled():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Demo reset endpoint is disabled.",
         )
+    my_id = str(me["id"])
     await seed_starter_community_if_enabled()
-    stats = await reset_demo_swipes_for_user(me)
-    win_id = current_5pm_window_id(tz_offset_minutes)
-    await users_collection.update_one(
-        {"id": str(me["id"])},
-        {"$set": {"daily_likes_used": 0, "likes_window_id": win_id}},
-    )
-    quota = await get_daily_likes_status(str(me["id"]), tz_offset_minutes=tz_offset_minutes)
+
+    fresh_me = await users_collection.find_one({"id": my_id}) or me
+    stored_reset_utc = _parse_iso_utc(fresh_me.get("likes_reset_at_utc"))
+    if stored_reset_utc is not None and datetime.now(timezone.utc) < stored_reset_utc:
+        cycle_start_utc = stored_reset_utc - timedelta(days=1)
+    else:
+        cycle_start_utc, _, _ = afterphive_cycle_bounds_utc(tz_offset_minutes)
+
+    stats = await reset_demo_swipes_for_user(me, cycle_start_utc=cycle_start_utc)
+    refund = int(stats.get("refunded_demo_likes") or 0)
+    if refund > 0:
+        current_used = max(0, int(fresh_me.get("daily_likes_used") or 0))
+        await users_collection.update_one(
+            {"id": my_id},
+            {"$set": {"daily_likes_used": max(0, current_used - refund)}},
+        )
+    quota = await get_daily_likes_status(my_id, tz_offset_minutes=tz_offset_minutes)
     return {"reset_count": stats["restored_count"], **quota}
 
 

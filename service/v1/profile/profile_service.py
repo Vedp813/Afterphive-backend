@@ -8,6 +8,8 @@ from pydantic import BaseModel, Field
 from config.db.mongo_db import (
     blocks_collection,
     conversations_collection,
+    group_invites_collection,
+    matches_collection,
     messages_collection,
     reports_collection,
     users_collection,
@@ -20,8 +22,15 @@ from service.v1.hobbies.catalog import (
 )
 from service.v1.location.cities import build_city_geo_fields, normalize_city_display
 from service.v1.matching.matching_service import compute_compatibility
+from service.v1.realtime.ws_manager import ws_manager
 
 MODERATION_AUTO_HIDE_REPORT_THRESHOLD = 3
+_ALLOWED_DATA_IMAGE_PREFIXES = (
+    "data:image/jpeg;base64,",
+    "data:image/jpg;base64,",
+    "data:image/png;base64,",
+    "data:image/webp;base64,",
+)
 
 
 class UpdateProfileRequest(BaseModel):
@@ -95,8 +104,14 @@ async def update_my_profile(me: Dict[str, Any], req: UpdateProfileRequest) -> Di
             p = (raw_photo or "").strip()
             if not p:
                 continue
-            if not (p.startswith("data:image/") or p.startswith("https://") or p.startswith("http://")):
-                raise HTTPException(status_code=400, detail="Invalid photo format.")
+            p_lower = p.lower()
+            is_valid_raster_data = any(p_lower.startswith(pref) for pref in _ALLOWED_DATA_IMAGE_PREFIXES)
+            is_valid_https = p_lower.startswith("https://")
+            if not (is_valid_raster_data or is_valid_https):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid photo format. Only JPEG, PNG, WebP, or HTTPS image URLs are allowed.",
+                )
             if len(p) > 400_000:
                 raise HTTPException(status_code=413, detail="Photo exceeds max compressed size (300 KB).")
             cleaned_photos.append(p)
@@ -159,11 +174,27 @@ async def set_free_tonight_flare(
 
 
 async def get_user_profile(viewer: Dict[str, Any], target_user_id: str) -> Dict[str, Any]:
-    target = await users_collection.find_one({"id": target_user_id})
+    viewer_id = str(viewer["id"])
+    target_id = (target_user_id or "").strip()
+    if viewer_id != target_id:
+        block_doc = await blocks_collection.find_one(
+            {
+                "$or": [
+                    {"blocker_id": viewer_id, "blocked_id": target_id},
+                    {"blocker_id": target_id, "blocked_id": viewer_id},
+                ]
+            }
+        )
+        if block_doc:
+            raise HTTPException(status_code=403, detail="User profile unavailable.")
+
+    target = await users_collection.find_one({"id": target_id})
     if not target or target.get("moderation_hidden"):
         raise HTTPException(status_code=404, detail="User profile not found.")
-    card = serialize_user(target, include_private=(str(viewer["id"]) == str(target["id"])))
-    if str(viewer["id"]) != str(target["id"]):
+    if viewer_id != str(target["id"]) and target.get("is_guest"):
+        raise HTTPException(status_code=404, detail="User profile not found.")
+    card = serialize_user(target, include_private=(viewer_id == str(target["id"])))
+    if viewer_id != str(target["id"]):
         card.update(compute_compatibility(viewer, target))
     return card
 
@@ -187,7 +218,54 @@ async def block_user(me: Dict[str, Any], req: SafetyActionRequest) -> Dict[str, 
         },
         upsert=True,
     )
+    pair_key = ":".join(sorted([my_id, target_id]))
+    await matches_collection.delete_many({"pair_key": pair_key})
+    await group_invites_collection.delete_many(
+        {
+            "$or": [
+                {"inviter_id": my_id, "invitee_id": target_id, "status": "pending"},
+                {"inviter_id": target_id, "invitee_id": my_id, "status": "pending"},
+            ]
+        }
+    )
+    dm_conv = await conversations_collection.find_one({"type": "direct", "pair_key": pair_key})
+    if dm_conv and dm_conv.get("id"):
+        await ws_manager.disconnect_room(str(dm_conv["id"]))
     return {"blocked": True, "target_user_id": target_id}
+
+
+async def _recompute_conversation_last_message(conversation_id: str) -> None:
+    if not conversation_id:
+        return
+    conv = await conversations_collection.find_one({"id": conversation_id})
+    if not conv:
+        return
+    quarantined_docs = await users_collection.find({"moderation_hidden": True}).to_list(length=1000)
+    quarantined_uids = [
+        str(d.get("id") or d.get("_id"))
+        for d in quarantined_docs
+        if (d.get("id") or d.get("_id"))
+    ]
+    query: Dict[str, Any] = {
+        "conversation_id": conversation_id,
+        "moderation_hidden": {"$ne": True},
+    }
+    if quarantined_uids:
+        query["sender_id"] = {"$nin": quarantined_uids}
+    latest_visible = (
+        await messages_collection.find(query)
+        .sort("created_at", -1)
+        .limit(1)
+        .to_list(length=1)
+    )
+    if latest_visible:
+        new_text = str(latest_visible[0].get("text") or "")
+    else:
+        new_text = str(conv.get("description") or "") if conv.get("type") == "group" else ""
+    await conversations_collection.update_one(
+        {"id": conversation_id},
+        {"$set": {"last_message_text": new_text}},
+    )
 
 
 async def report_user(me: Dict[str, Any], req: SafetyActionRequest) -> Dict[str, Any]:
@@ -196,9 +274,15 @@ async def report_user(me: Dict[str, Any], req: SafetyActionRequest) -> Dict[str,
       - target_type == 'user'
       - target_type == 'group'
       - target_type == 'message'
-    Immediately hides reported messages/groups from the reporter's feed and auto-quarantines
-    targets reaching >= 3 distinct community reports.
+    Immediately hides reported messages/groups/users from the reporter's feed and auto-quarantines
+    targets reaching >= 3 distinct verified community reports.
     """
+    if me.get("is_guest"):
+        raise HTTPException(
+            status_code=403,
+            detail="Sign in with Google or Email to submit community safety reports.",
+        )
+
     my_id = str(me["id"])
     target_type = (req.target_type or "user").strip().lower()
     target_id = (req.target_id or req.target_user_id or "").strip()
@@ -208,8 +292,35 @@ async def report_user(me: Dict[str, Any], req: SafetyActionRequest) -> Dict[str,
     if target_type == "user" and target_id == my_id:
         raise HTTPException(status_code=400, detail="Cannot report your own profile.")
 
+    target_msg: Optional[Dict[str, Any]] = None
+    if target_type == "message":
+        target_msg = await messages_collection.find_one({"id": target_id})
+        if not target_msg:
+            raise HTTPException(status_code=404, detail="Message not found.")
+        if str(target_msg.get("sender_id") or "") == my_id:
+            raise HTTPException(status_code=400, detail="Cannot report your own message.")
+        msg_conv_id = str(target_msg.get("conversation_id") or "").strip()
+        if msg_conv_id:
+            msg_conv = await conversations_collection.find_one({"id": msg_conv_id})
+            if msg_conv:
+                conv_members = [str(x) for x in (msg_conv.get("member_ids") or [])]
+                if my_id not in conv_members and not msg_conv.get("is_public"):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Only conversation participants can report this message.",
+                    )
+    elif target_type == "group":
+        target_grp = await conversations_collection.find_one({"id": target_id, "type": "group"})
+        if target_grp and str(target_grp.get("creator_id") or "") == my_id:
+            raise HTTPException(status_code=400, detail="Cannot report your own group.")
+
     now_iso = datetime.now(timezone.utc).isoformat()
     rep_id = f"rep_{uuid.uuid4().hex[:18]}"
+    # Always trust the canonical conversation_id stored on target_msg before caller-supplied conversation_id!
+    conv_id_clean = (
+        (str(target_msg.get("conversation_id") or "").strip() if target_msg else "")
+        or (req.conversation_id or "").strip()
+    )
     await reports_collection.update_one(
         {"reporter_id": my_id, "target_type": target_type, "target_id": target_id},
         {
@@ -219,7 +330,7 @@ async def report_user(me: Dict[str, Any], req: SafetyActionRequest) -> Dict[str,
                 "target_type": target_type,
                 "target_id": target_id,
                 "target_user_id": (req.target_user_id or (target_id if target_type == "user" else "")).strip(),
-                "conversation_id": (req.conversation_id or "").strip(),
+                "conversation_id": conv_id_clean,
                 "reason": (req.reason or "Reported").strip(),
                 "details": (req.details or "").strip(),
                 "status": "pending",
@@ -230,7 +341,7 @@ async def report_user(me: Dict[str, Any], req: SafetyActionRequest) -> Dict[str,
         upsert=True,
     )
 
-    # Immediately hide reported message or group for the reporting user (Google Play UGC policy)
+    # Immediately hide reported content for the reporting user (Google Play UGC policy)
     if target_type == "message":
         await messages_collection.update_one(
             {"id": target_id},
@@ -239,10 +350,28 @@ async def report_user(me: Dict[str, Any], req: SafetyActionRequest) -> Dict[str,
     elif target_type == "group":
         await conversations_collection.update_one(
             {"id": target_id},
-            {"$addToSet": {"reported_by_user_ids": my_id}},
+            {
+                "$addToSet": {"reported_by_user_ids": my_id},
+                "$pull": {"member_ids": my_id},
+            },
         )
+    elif target_type == "user":
+        await blocks_collection.update_one(
+            {"blocker_id": my_id, "blocked_id": target_id},
+            {
+                "$set": {
+                    "blocker_id": my_id,
+                    "blocked_id": target_id,
+                    "reason": (req.reason or "Reported").strip(),
+                    "created_at": now_iso,
+                }
+            },
+            upsert=True,
+        )
+        pair_key = ":".join(sorted([my_id, target_id]))
+        await matches_collection.delete_many({"pair_key": pair_key})
 
-    # Auto-quarantine target globally once >= 3 distinct users report it
+    # Auto-quarantine target globally once >= 3 distinct non-guest users report it
     total_reports = await reports_collection.count_documents(
         {"target_type": target_type, "target_id": target_id}
     )
@@ -251,10 +380,18 @@ async def report_user(me: Dict[str, Any], req: SafetyActionRequest) -> Dict[str,
         auto_hidden = True
         if target_type == "user":
             await users_collection.update_one({"id": target_id}, {"$set": {"moderation_hidden": True}})
+            await ws_manager.disconnect_all_for_user(target_id)
+            affected_convs = await conversations_collection.find({"member_ids": target_id}).to_list(length=200)
+            for ac in affected_convs:
+                cid = str(ac.get("id") or "")
+                if cid:
+                    await _recompute_conversation_last_message(cid)
         elif target_type == "group":
             await conversations_collection.update_one({"id": target_id}, {"$set": {"moderation_hidden": True}})
+            await ws_manager.disconnect_room(target_id)
         elif target_type == "message":
             await messages_collection.update_one({"id": target_id}, {"$set": {"moderation_hidden": True}})
+            await _recompute_conversation_last_message(conv_id_clean)
 
     return {
         "reported": True,

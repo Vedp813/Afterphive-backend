@@ -293,6 +293,7 @@ class TestAfterPhiveBackend(unittest.TestCase):
                     "sub": "firebase_google_uid_ved",
                     "user_id": "firebase_google_uid_ved",
                     "email": "ved@afterphive.app",
+                    "email_verified": True,
                     "name": "Ved Patel",
                     "iat": int(now_utc.timestamp()),
                     "exp": int(now_utc.timestamp()) + 1800,
@@ -593,6 +594,209 @@ class TestAfterPhiveBackend(unittest.TestCase):
 
             me_after_del = client.get("/api/v1/auth/me", headers=h2_fresh)
             self.assertEqual(me_after_del.status_code, 401)
+
+    def test_security_pagination_and_moderation_regressions(self) -> None:
+        with TestClient(app) as client:
+            u1 = client.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": "sec.a@afterphive.app",
+                    "password": "password123",
+                    "name": "Sec Alice",
+                    "city": "Bengaluru",
+                    "hobbies": ["Badminton"],
+                },
+            ).json()
+            u2 = client.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": "sec.b@afterphive.app",
+                    "password": "password123",
+                    "name": "Sec Bob",
+                    "city": "Bengaluru",
+                    "hobbies": ["Badminton"],
+                },
+            ).json()
+            h1 = {"Authorization": f"Bearer {u1['access_token']}"}
+            h2 = {"Authorization": f"Bearer {u2['access_token']}"}
+
+            # 1. Un-matched direct chat must be rejected (403)
+            unmatched_dm = client.post(
+                "/api/v1/chats/direct",
+                headers=h2,
+                json={"target_user_id": u1["user"]["id"]},
+            )
+            self.assertEqual(unmatched_dm.status_code, 403)
+
+            # 2. SVG / HTTP photos must be rejected (400)
+            svg_try = client.patch(
+                "/api/v1/profile/me",
+                headers=h1,
+                json={"photos": ["data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="]},
+            )
+            self.assertEqual(svg_try.status_code, 400)
+
+            # 3. Guest report Sybil protection (403)
+            guest = client.post("/api/v1/auth/guest", json={}).json()
+            g_rep = client.post(
+                "/api/v1/safety/report",
+                headers={"Authorization": f"Bearer {guest['access_token']}"},
+                json={"target_type": "user", "target_id": u1["user"]["id"]},
+            )
+            self.assertEqual(g_rep.status_code, 403)
+
+            # 4. >80 messages pagination returns the NEWEST messages in chronological order
+            grp = client.post(
+                "/api/v1/groups",
+                headers=h1,
+                json={"title": "Pagination Squad", "hobby": "Badminton", "is_public": True},
+            ).json()
+            gid = grp["id"]
+            for idx in range(85):
+                res = client.post(
+                    f"/api/v1/chats/{gid}/messages",
+                    headers=h1,
+                    json={"text": f"Msg #{idx}"},
+                )
+                self.assertEqual(res.status_code, 201)
+            fetched = client.get(f"/api/v1/chats/{gid}/messages?limit=80", headers=h1).json()["items"]
+            self.assertEqual(len(fetched), 80)
+            self.assertEqual(fetched[-1]["text"], "Msg #84")
+            self.assertEqual(fetched[0]["text"], "Msg #5")
+
+            # 5. Password reset revokes pre-reset access & refresh tokens
+            forgot = client.post("/api/v1/auth/forgot-password", json={"email": "sec.a@afterphive.app"}).json()
+            client.post(
+                "/api/v1/auth/reset-password",
+                json={
+                    "email": "sec.a@afterphive.app",
+                    "code": forgot["dev_reset_code"],
+                    "new_password": "newSecPassword99!",
+                },
+            )
+            self.assertEqual(client.get("/api/v1/auth/me", headers=h1).status_code, 401)
+            self.assertEqual(
+                client.post(
+                    "/api/v1/auth/token/refresh-jwt",
+                    json={"refresh_token": u1["refresh_token"]},
+                ).status_code,
+                401,
+            )
+
+    def test_redteam_firebase_linking_tombstone_quota_rollover_and_quarantine(self):
+        from unittest.mock import AsyncMock, patch
+
+        from common.util.verify_user import DELETED_USER_IDS
+
+        with TestClient(app) as client:
+            # 1. Pre-registration account takeover defense on verified Firebase account linking
+            squatter = client.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": "victim.google@afterphive.app",
+                    "password": "SquatterPassword123!",
+                    "name": "Squatter",
+                },
+            ).json()
+            squatter_headers = {"Authorization": f"Bearer {squatter['access_token']}"}
+
+            with patch(
+                "service.v1.auth.jwt_service.verify_firebase_id_token",
+                new=AsyncMock(
+                    return_value={
+                        "user_id": "fb_real_victim_uid_001",
+                        "email": "victim.google@afterphive.app",
+                        "email_verified": True,
+                        "name": "Real Victim",
+                    }
+                ),
+            ):
+                fb_res = client.post(
+                    "/api/v1/auth/firebase",
+                    json={"id_token": "mock_verified_firebase_token", "city": "Bengaluru"},
+                )
+                self.assertEqual(fb_res.status_code, 200, fb_res.text)
+
+            # Squatter's pre-existing JWT and password MUST now be rejected!
+            self.assertEqual(client.get("/api/v1/auth/me", headers=squatter_headers).status_code, 401)
+            self.assertEqual(
+                client.post(
+                    "/api/v1/auth/email-login",
+                    json={"email": "victim.google@afterphive.app", "password": "SquatterPassword123!"},
+                ).status_code,
+                401,
+            )
+
+            # 2. Persistent deleted_users tombstone survives DELETED_USER_IDS clear & never re-binds by email
+            del_user = client.post(
+                "/api/v1/auth/register",
+                json={"email": "rebind.test@afterphive.app", "password": "Password123!", "name": "Old Owner"},
+            ).json()
+            old_headers = {"Authorization": f"Bearer {del_user['access_token']}"}
+            self.assertEqual(client.delete("/api/v1/auth/account", headers=old_headers).status_code, 200)
+            DELETED_USER_IDS.clear()  # Simulate worker restart!
+
+            # Re-registering the same email creates a brand-new UID; old deleted JWT MUST still return 401!
+            new_owner = client.post(
+                "/api/v1/auth/register",
+                json={"email": "rebind.test@afterphive.app", "password": "NewPassword123!", "name": "New Owner"},
+            ).json()
+            self.assertNotEqual(new_owner["user"]["id"], del_user["user"]["id"])
+            self.assertEqual(client.get("/api/v1/auth/me", headers=old_headers).status_code, 401)
+
+            # 3. Quarantined user's squads & messages are hidden from bystanders
+            bad = client.post(
+                "/api/v1/auth/register",
+                json={"email": "bad.actor@afterphive.app", "password": "Password123!", "name": "Bad Actor"},
+            ).json()
+            bad_h = {"Authorization": f"Bearer {bad['access_token']}"}
+            bad_id = bad["user"]["id"]
+
+            bystander = client.post(
+                "/api/v1/auth/register",
+                json={"email": "bystander@afterphive.app", "password": "Password123!", "name": "Bystander"},
+            ).json()
+            bys_h = {"Authorization": f"Bearer {bystander['access_token']}"}
+
+            bad_grp = client.post(
+                "/api/v1/groups",
+                headers=bad_h,
+                json={"title": "Spammer Public Squad", "hobby": "Badminton", "is_public": True},
+            ).json()
+            shared_grp = client.post(
+                "/api/v1/groups",
+                headers=bys_h,
+                json={"title": "Clean Bystander Squad", "hobby": "Badminton", "is_public": True},
+            ).json()
+            client.post(f"/api/v1/groups/{shared_grp['id']}/join", headers=bad_h)
+            client.post(
+                f"/api/v1/chats/{shared_grp['id']}/messages",
+                headers=bad_h,
+                json={"text": "Toxic spam message from bad actor"},
+            )
+
+            for r_idx in range(3):
+                rep_u = client.post(
+                    "/api/v1/auth/register",
+                    json={
+                        "email": f"mod.rep.{r_idx}@afterphive.app",
+                        "password": "Password123!",
+                        "name": f"Rep {r_idx}",
+                    },
+                ).json()
+                client.post(
+                    "/api/v1/safety/report",
+                    headers={"Authorization": f"Bearer {rep_u['access_token']}"},
+                    json={"target_type": "user", "target_id": bad_id, "reason": "harassment"},
+                )
+
+            # Bystander should no longer see bad_grp, bad_actor's message, or bad_actor's last_message_text
+            pub_ids = [g["id"] for g in client.get("/api/v1/groups", headers=bys_h).json()["items"]]
+            self.assertNotIn(bad_grp["id"], pub_ids)
+            clean_msgs = client.get(f"/api/v1/chats/{shared_grp['id']}/messages", headers=bys_h).json()["items"]
+            self.assertFalse(any(m["sender_id"] == bad_id for m in clean_msgs))
+            refreshed_shared = client.get(f"/api/v1/chats/{shared_grp['id']}", headers=bys_h).json()
+            self.assertNotIn("Toxic spam message", refreshed_shared["last_message_text"])
 
 
 if __name__ == "__main__":

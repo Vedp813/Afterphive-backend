@@ -238,6 +238,7 @@ def search_cities(query: Optional[str] = None) -> List[Dict[str, Any]]:
                 {
                     "city": entry["city"],
                     "country": entry["country"],
+                    "aliases": entry.get("aliases", []),
                     "areas": entry.get("areas", []),
                 }
             )

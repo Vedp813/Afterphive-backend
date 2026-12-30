@@ -3,12 +3,24 @@ from typing import Any, Dict, Optional
 import httpx
 from fastapi import Depends, Header, HTTPException, status
 
-from datetime import datetime, timezone
 from common.util.jwt_auth import decode_jwt_token
-from config.db.mongo_db import USING_MONGODB, users_collection
+from config.db.mongo_db import deleted_users_collection, users_collection
 from service.v1.auth.constants.constants import HEADERS, MOJOAUTH_BASE_URL, MOJOAUTH_KEY
 
 DELETED_USER_IDS: set[str] = set()
+
+
+async def is_user_deleted(uid: Optional[str]) -> bool:
+    clean = (uid or "").strip()
+    if not clean:
+        return False
+    if clean in DELETED_USER_IDS:
+        return True
+    doc = await deleted_users_collection.find_one({"id": clean})
+    if doc:
+        DELETED_USER_IDS.add(clean)
+        return True
+    return False
 
 
 async def verify_auth_token(
@@ -79,7 +91,7 @@ async def get_current_user(
 ) -> Dict[str, Any]:
     """Fetch the authenticated user document from MongoDB / in-memory store."""
     user_id = token_payload.get("sub")
-    if user_id and str(user_id) in DELETED_USER_IDS:
+    if user_id and await is_user_deleted(str(user_id)):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Account has been deleted.",
@@ -91,46 +103,31 @@ async def get_current_user(
         user = await users_collection.find_one({"id": str(user_id)})
         if not user:
             user = await users_collection.find_one({"_id": str(user_id)})
-    if not user and email:
+    # Only fall back to email lookup for legacy third-party MojoAuth payloads, NEVER for AfterPhive sub-bound JWTs!
+    if not user and email and token_payload.get("iss") != "afterphive":
         user = await users_collection.find_one({"email": email})
-
-    if not user and not USING_MONGODB and user_id:
-        # In local zero-config in-memory dev mode, seamlessly rehydrate valid signed JWT sessions after server reloads
-        now_iso = datetime.now(timezone.utc).isoformat()
-        is_guest = email.endswith("@guest.afterphive.app")
-        display_name = (
-            f"Player {str(user_id)[:4].upper()}"
-            if is_guest
-            else (email.split("@")[0].replace(".", " ").title() or "Member")
-        )
-        rehydrated: Dict[str, Any] = {
-            "_id": str(user_id),
-            "id": str(user_id),
-            "email": email or f"{user_id}@guest.afterphive.app",
-            "password_hash": "",
-            "name": display_name,
-            "bio": "Down for evening sports, walks & spontaneous hangouts after 5!",
-            "city": "Bengaluru",
-            "hobbies": ["Badminton", "Evening Walk"],
-            "skill_level": "Casual / Just for Fun",
-            "availability": ["Weekday Evenings (5–9 PM)", "Weekends"],
-            "looking_for": ["1-on-1 Buddy", "Group Squads"],
-            "avatar_emoji": "🏸",
-            "avatar_color": "#FF6B4A",
-            "onboarding_completed": True,
-            "is_guest": is_guest,
-            "is_demo": False,
-            "created_at": now_iso,
-            "updated_at": now_iso,
-        }
-        await users_collection.insert_one(rehydrated)
-        return rehydrated
 
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authenticated user record not found.",
         )
+
+    if user.get("moderation_hidden"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account suspended due to community safety reports.",
+        )
+
+    if token_payload.get("iss") == "afterphive":
+        tok_ver = int(token_payload.get("ver") or 0)
+        user_ver = int(user.get("token_version") or 0)
+        if tok_ver != user_ver:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session expired after password change. Please sign in again.",
+            )
+
     return user
 
 
@@ -144,9 +141,13 @@ async def verify_ws_token(token: str) -> Optional[Dict[str, Any]]:
         return None
 
     user_id = payload.get("sub")
-    if not user_id:
+    if not user_id or await is_user_deleted(str(user_id)):
         return None
     user = await users_collection.find_one({"id": str(user_id)})
+    if not user or user.get("moderation_hidden"):
+        return None
+    if int(payload.get("ver") or 0) != int(user.get("token_version") or 0):
+        return None
     return user
 
 
@@ -164,6 +165,11 @@ async def get_optional_current_user(
     except ValueError:
         return None
     uid = payload.get("sub")
-    if not uid:
+    if not uid or await is_user_deleted(str(uid)):
         return None
-    return await users_collection.find_one({"id": str(uid)})
+    user = await users_collection.find_one({"id": str(uid)})
+    if not user or user.get("moderation_hidden"):
+        return None
+    if int(payload.get("ver") or 0) != int(user.get("token_version") or 0):
+        return None
+    return user

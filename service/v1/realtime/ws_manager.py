@@ -21,6 +21,8 @@ class ConnectionManager:
         self._node_id = uuid.uuid4().hex[:12]
         self._rooms: Dict[str, Set[WebSocket]] = defaultdict(set)
         self._user_sockets: Dict[str, Set[WebSocket]] = defaultdict(set)
+        self._user_room_sockets: Dict[str, Set[tuple[str, WebSocket]]] = defaultdict(set)
+        self._socket_owner: Dict[WebSocket, str] = {}
         self._listener_task: Optional[asyncio.Task] = None
 
     def ensure_redis_subscriber(self) -> None:
@@ -73,9 +75,17 @@ class ConnectionManager:
         except Exception as exc:
             logger.debug(f"Redis WS subscriber loop stopped ({exc}); local fan-out remains active.")
 
-    async def connect(self, conversation_id: str, websocket: WebSocket) -> None:
+    async def connect(
+        self,
+        conversation_id: str,
+        websocket: WebSocket,
+        user_id: Optional[str] = None,
+    ) -> None:
         await websocket.accept()
         self._rooms[conversation_id].add(websocket)
+        if user_id:
+            self._user_room_sockets[user_id].add((conversation_id, websocket))
+            self._socket_owner[websocket] = user_id
         self.ensure_redis_subscriber()
 
     def disconnect(self, conversation_id: str, websocket: WebSocket) -> None:
@@ -84,6 +94,37 @@ class ConnectionManager:
             room.discard(websocket)
             if not room:
                 self._rooms.pop(conversation_id, None)
+        uid = self._socket_owner.pop(websocket, None)
+        if uid and uid in self._user_room_sockets:
+            self._user_room_sockets[uid].discard((conversation_id, websocket))
+            if not self._user_room_sockets[uid]:
+                self._user_room_sockets.pop(uid, None)
+
+    async def disconnect_room(self, conversation_id: str) -> None:
+        room_sockets = list(self._rooms.get(conversation_id, set()))
+        for ws in room_sockets:
+            self.disconnect(conversation_id, ws)
+            try:
+                await ws.close(code=4403)
+            except Exception:
+                pass
+
+    async def disconnect_all_for_user(self, user_id: str) -> None:
+        notif_sockets = list(self._user_sockets.get(user_id, set()))
+        for ws in notif_sockets:
+            self.disconnect_user(user_id, ws)
+            try:
+                await ws.close(code=4401)
+            except Exception:
+                pass
+
+        room_entries = list(self._user_room_sockets.get(user_id, set()))
+        for conv_id, ws in room_entries:
+            self.disconnect(conv_id, ws)
+            try:
+                await ws.close(code=4401)
+            except Exception:
+                pass
 
     async def _deliver_local_room(self, conversation_id: str, payload: Dict[str, Any]) -> None:
         room = list(self._rooms.get(conversation_id, set()))

@@ -27,13 +27,17 @@ _IP_REQUEST_WINDOWS: Dict[str, Deque[float]] = defaultdict(deque)
 
 def _parse_cors_origins() -> list[str]:
     raw = (os.getenv("CORS_ORIGINS") or "").strip()
-    if raw and raw != "*":
+    if raw == "*":
+        return ["*"]
+    if raw:
         return [item.strip() for item in raw.split(",") if item.strip()]
     if IS_PRODUCTION:
         return [
             "https://afterphive.app",
             "https://www.afterphive.app",
             "https://afterphive-backend.onrender.com",
+            "https://awalk-145dc.web.app",
+            "https://awalk-145dc.firebaseapp.com",
         ]
     return ["*"]
 
@@ -70,10 +74,27 @@ app.add_middleware(
 )
 
 
+def _extract_client_ip(request: Request) -> str:
+    peer = (request.client.host if request.client else "unknown") or "unknown"
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        # Reverse proxies (Render/Cloudflare) append the true client IP on the right;
+        # never trust attacker-controlled leftmost X-Forwarded-For entries.
+        rightmost = xff.rsplit(",", 1)[-1].strip()
+        if rightmost:
+            return rightmost
+    return peer
+
+
 @app.middleware("http")
 async def security_headers_and_rate_limit_middleware(request: Request, call_next):
-    client_host = (request.client.host if request.client else "unknown") or "unknown"
-    if client_host not in ("testclient", "127.0.0.1", "localhost") and RATE_LIMIT_MAX_REQ_PER_MIN > 0:
+    raw_peer = (request.client.host if request.client else "") or ""
+    has_xff = bool((request.headers.get("x-forwarded-for") or "").strip())
+    is_direct_test_loopback = (
+        not has_xff and raw_peer in ("testclient", "127.0.0.1", "localhost", "::1")
+    )
+    client_host = _extract_client_ip(request)
+    if not is_direct_test_loopback and RATE_LIMIT_MAX_REQ_PER_MIN > 0:
         now = time.monotonic()
         bucket = _IP_REQUEST_WINDOWS[client_host]
         while bucket and now - bucket[0] > 60.0:
@@ -86,13 +107,20 @@ async def security_headers_and_rate_limit_middleware(request: Request, call_next
             )
         bucket.append(now)
         if len(_IP_REQUEST_WINDOWS) > 10000:
-            _IP_REQUEST_WINDOWS.clear()
+            stale_ips = [ip for ip, q in _IP_REQUEST_WINDOWS.items() if not q or now - q[-1] > 60.0]
+            for ip in stale_ips[:5000]:
+                _IP_REQUEST_WINDOWS.pop(ip, None)
 
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    if request.url.path not in ("/docs", "/redoc"):
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: https:; "
+            "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        )
     if IS_PRODUCTION:
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
@@ -112,9 +140,10 @@ async def root():
 
 
 @app.get("/plan/{short_code}", response_class=HTMLResponse, include_in_schema=not IS_PRODUCTION)
-async def shareable_game_pass_page(short_code: str):
+async def shareable_game_pass_page(short_code: str, request: Request):
     """Viral 'Fill the Court' Game Pass Card with OpenGraph preview & deep link."""
-    pass_data = await chat_service.get_plan_by_short_code(short_code)
+    base_override = str(request.base_url).rstrip("/") if not os.getenv("PUBLIC_SHARE_BASE_URL") else None
+    pass_data = await chat_service.get_plan_by_short_code(short_code, base_url_override=base_override)
     return HTMLResponse(content=chat_service.render_game_pass_html(pass_data))
 
 

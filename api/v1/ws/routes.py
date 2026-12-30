@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 
 from common.util.verify_user import verify_ws_token
-from config.db.mongo_db import conversations_collection
+from config.db.mongo_db import conversations_collection, users_collection
 from service.v1.chat import chat_service
 from service.v1.realtime.ws_manager import ws_manager
 
@@ -20,7 +20,7 @@ async def chat_websocket_endpoint(
         return
 
     conv = await conversations_collection.find_one({"id": conversation_id})
-    if not conv:
+    if not conv or conv.get("moderation_hidden"):
         await websocket.close(code=4404)
         return
 
@@ -30,10 +30,38 @@ async def chat_websocket_endpoint(
         await websocket.close(code=4403)
         return
 
-    await ws_manager.connect(conversation_id, websocket)
+    blocked_ids = await chat_service._get_blocked_ids(uid)
+    if conv.get("type") == "direct":
+        others = [m for m in members if m != uid]
+        if any(o in blocked_ids for o in others):
+            await websocket.close(code=4403)
+            return
+        for oid in others:
+            partner_doc = await users_collection.find_one({"id": oid})
+            if partner_doc and partner_doc.get("moderation_hidden"):
+                await websocket.close(code=4403)
+                return
+    elif uid not in members:
+        creator_uid = str(conv.get("creator_id") or "")
+        if creator_uid in blocked_ids:
+            await websocket.close(code=4403)
+            return
+        if creator_uid:
+            creator_doc = await users_collection.find_one({"id": creator_uid})
+            if creator_doc and creator_doc.get("moderation_hidden"):
+                await websocket.close(code=4403)
+                return
+
+    await ws_manager.connect(conversation_id, websocket, user_id=uid)
     try:
         while True:
             payload = await websocket.receive_json()
+            live_user = await verify_ws_token(token)
+            live_conv = await conversations_collection.find_one({"id": conversation_id})
+            if not live_user or not live_conv or live_conv.get("moderation_hidden"):
+                ws_manager.disconnect(conversation_id, websocket)
+                await websocket.close(code=4401)
+                return
             action = payload.get("action") or "message"
             if action == "typing":
                 await ws_manager.broadcast(
@@ -42,7 +70,7 @@ async def chat_websocket_endpoint(
                         "event": "typing",
                         "data": {
                             "user_id": uid,
-                            "user_name": user.get("name") or "Buddy",
+                            "user_name": live_user.get("name") or "Buddy",
                         },
                     },
                 )
@@ -52,7 +80,7 @@ async def chat_websocket_endpoint(
                 text = (payload.get("text") or "").strip()
                 if text:
                     await chat_service.send_message(
-                        user,
+                        live_user,
                         conversation_id,
                         chat_service.SendMessageRequest(text=text, message_type="text"),
                     )
@@ -77,6 +105,11 @@ async def user_notifications_websocket(
     try:
         while True:
             payload = await websocket.receive_json()
+            live_user = await verify_ws_token(token)
+            if not live_user:
+                ws_manager.disconnect_user(uid, websocket)
+                await websocket.close(code=4401)
+                return
             if payload.get("action") == "ping":
                 await websocket.send_json({"event": "pong"})
     except WebSocketDisconnect:

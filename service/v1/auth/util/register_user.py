@@ -6,6 +6,7 @@ from config.db.mongo_db import (
     community_collection,
     community_membership_collection,
     conversations_collection,
+    deleted_users_collection,
     group_invites_collection,
     matches_collection,
     messages_collection,
@@ -24,6 +25,8 @@ async def initialize_auth_indexes() -> None:
     try:
         await users_collection.create_index("id", unique=True)
         await users_collection.create_index("email", unique=True)
+        await deleted_users_collection.create_index("id", unique=True)
+        await deleted_users_collection.create_index("expires_at", expireAfterSeconds=0)
         await users_collection.create_index([("location", "2dsphere")], sparse=True)
         await users_collection.create_index("hobbies")
         await users_collection.create_index([("city_base", 1), ("is_guest", 1)])
@@ -38,8 +41,15 @@ async def initialize_auth_indexes() -> None:
         await group_invites_collection.create_index([("group_id", 1), ("invitee_id", 1)], unique=True)
         await group_invites_collection.create_index([("invitee_id", 1), ("status", 1)])
         await reports_collection.create_index([("target_type", 1), ("target_id", 1)])
+        await reports_collection.create_index(
+            [("reporter_id", 1), ("target_type", 1), ("target_id", 1)],
+            unique=True,
+        )
         await password_resets_collection.create_index("email")
-        await vouch_events_collection.create_index([("message_id", 1), ("voucher_id", 1), ("attendee_id", 1)], unique=True)
+        await vouch_events_collection.create_index(
+            [("message_id", 1), ("attendee_id", 1)],
+            unique=True,
+        )
 
         # Legacy indexes
         await community_collection.create_index("community", unique=True)
